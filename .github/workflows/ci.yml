@@ -8,16 +8,26 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  # Ubuntu's mysqlclient.pc reports the library ABI version. Use
+  # mysql_config so mysqlclient-sys selects bindings by the MySQL version.
+  MYSQLCLIENT_NO_PKG_CONFIG: "1"
+  LIBMARIADB_NO_PKG_CONFIG: "1"
 
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.backend == 'mysql' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
         backend: [mysql, postgres]
     steps:
       - uses: actions/checkout@v4
+      - name: Install MySQL client development files
+        if: matrix.backend == 'mysql'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmysqlclient-dev
+          mysql_config --version
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.92.0
@@ -38,7 +48,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   test-mysql:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -59,6 +69,11 @@ jobs:
       DURABLE_WORKFLOWS_TEST_DATABASE_URL: mysql://root:durable@127.0.0.1:3306/mysql
     steps:
       - uses: actions/checkout@v4
+      - name: Install MySQL client development files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmysqlclient-dev
+          mysql_config --version
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.92.0
@@ -113,7 +128,7 @@ jobs:
   # fall below spec/traces/expected.json.
   trace-check:
     needs: [test-mysql, test-postgres]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.backend == 'mysql' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -127,6 +142,12 @@ jobs:
       DURABLE_WORKFLOWS_TEST_DATABASE_URL: ${{ matrix.url }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install MySQL client development files
+        if: matrix.backend == 'mysql'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmysqlclient-dev
+          mysql_config --version
       # Both servers start from steps (a service container cannot be chosen per
       # matrix entry, and Postgres needs max_connections). Health checks use TCP.
       - name: Start MySQL 8.4
