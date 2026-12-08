@@ -707,7 +707,7 @@ async fn bounded_shutdown_leaves_a_lease_for_a_second_runtime_to_recover() {
 }
 
 #[tokio::test]
-async fn worker_panics_are_retained_restarted_and_reported_on_shutdown() {
+async fn worker_panic_is_a_retryable_attempt_and_shutdown_stays_clean() {
     let Some(pool) = support::fresh_pool().await else {
         return;
     };
@@ -719,18 +719,23 @@ async fn worker_panics_are_retained_restarted_and_reported_on_shutdown() {
         .await
         .expect("runtime ready");
     context.started.notified().await;
-    tokio::time::sleep(Duration::from_millis(30)).await;
 
-    let error = handle
+    // The first attempt's panic schedules a retry (fixed 1 s policy).
+    let row = wait_for_activity_status(&pool, activity_id, "pending").await;
+    assert_eq!(row.attempt_count, 1);
+    assert_eq!(
+        row.last_error_category.as_deref(),
+        Some(durable_workflows::ACTIVITY_PANIC_CATEGORY)
+    );
+    assert!(row
+        .last_error_message
+        .as_deref()
+        .is_some_and(|message| message.contains("intentional runtime supervision panic")));
+
+    handle
         .shutdown(Duration::from_secs(1))
         .await
-        .expect_err("panic remains visible");
-    assert!(error
-        .errors
-        .iter()
-        .any(|error| error.panicked && error.task == "activity-dispatcher"));
-    let row = wait_for_activity_status(&pool, activity_id, "running").await;
-    assert_eq!(row.attempt_count, 1);
+        .expect("a handler panic is not a runtime task failure");
 
     let mut connection = pool.get().await.expect("test connection");
     support::drop_durable_tables(&mut connection).await;
