@@ -13,7 +13,7 @@ use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use durable_workflows::{
     persistence::{ActivityRow, NewActivityRow},
-    schema::{durable_activity, durable_workflow, durable_workflow_event},
+    schema::{durable_activity, durable_activity_attempt, durable_workflow},
     ActivityContext, ActivityError, ActivityHandler, ActivityRegistry, ActivityTopic,
     DurableActivity, DurableError, DurableRuntime, DurableStore, DurableWorkflow, RetryPolicy,
     RuntimeConfig, StartOptions, TopicRegistry, WorkflowContext, WorkflowError, WorkflowEvent,
@@ -416,7 +416,17 @@ async fn wait_for_activity_status(
     activity_id: durable_workflows::ActivityId,
     expected: &str,
 ) -> ActivityRow {
-    for _ in 0..400 {
+    wait_for_activity_status_within(pool, activity_id, expected, Duration::from_secs(2)).await
+}
+
+async fn wait_for_activity_status_within(
+    pool: &durable_workflows::DurablePool,
+    activity_id: durable_workflows::ActivityId,
+    expected: &str,
+    within: Duration,
+) -> ActivityRow {
+    let deadline = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < deadline {
         let mut connection = pool.get().await.expect("test connection");
         let row = durable_activity::table
             .find(activity_id)
@@ -727,7 +737,7 @@ async fn worker_panics_are_retained_restarted_and_reported_on_shutdown() {
 }
 
 #[tokio::test]
-async fn activity_dispatcher_restarts_without_waiting_for_blocked_sibling() {
+async fn activity_panic_leaves_the_dispatcher_and_its_siblings_running() {
     let Some(pool) = support::fresh_pool().await else {
         return;
     };
@@ -743,6 +753,7 @@ async fn activity_dispatcher_restarts_without_waiting_for_blocked_sibling() {
     set_activity_available_in(&pool, probe_id, Duration::from_secs(3_600)).await;
     let mut config = runtime_config();
     config.max_workers_per_topic = 2;
+    config.max_task_restarts = 1;
     let handle = runtime(pool.clone(), context.clone(), "continuation", config)
         .spawn()
         .await
@@ -751,32 +762,40 @@ async fn activity_dispatcher_restarts_without_waiting_for_blocked_sibling() {
 
     set_activity_available_in(&pool, panic_id, Duration::ZERO).await;
     context.panic_started.notified().await;
-    set_activity_available_in(&pool, probe_id, Duration::ZERO).await;
+    // The panic is the attempt's outcome: one attempt, so it dead-letters.
+    let panicked =
+        wait_for_activity_status_within(&pool, panic_id, "dead_lettered", Duration::from_secs(10))
+            .await;
+    assert_eq!(panicked.attempt_count, 1);
+    assert_eq!(
+        panicked.last_error_category.as_deref(),
+        Some(durable_workflows::ACTIVITY_PANIC_CATEGORY)
+    );
+    assert!(panicked
+        .last_error_message
+        .as_deref()
+        .is_some_and(|message| message.contains("intentional continuation panic")));
 
-    // A restart may sweep before the probe is inserted, then use the normal
-    // one-second dispatcher backoff; leave time for the following database claim.
-    tokio::time::timeout(Duration::from_secs(5), context.probe_started.notified())
+    // The same dispatcher, never restarted, claims the next activity while
+    // the sibling execution is still running.
+    set_activity_available_in(&pool, probe_id, Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(15), context.probe_started.notified())
         .await
-        .expect("restarted dispatcher claims before sibling completes");
+        .expect("dispatcher claims after the panic");
     assert!(!AtomicBool::load(
         &context.blocked_completed,
         Ordering::SeqCst
     ));
+    assert!(!handle.cancellation_token().is_cancelled());
 
     context.release_blocked.notify_one();
     wait_for_activity_status(&pool, blocked_id, "succeeded").await;
     wait_for_activity_status(&pool, probe_id, "succeeded").await;
 
-    let error = handle
+    handle
         .shutdown(Duration::from_secs(1))
         .await
-        .expect_err("panic remains visible");
-    assert!(error
-        .errors
-        .iter()
-        .any(|error| error.panicked && error.task == "activity-dispatcher"));
-    let panic_row = wait_for_activity_status(&pool, panic_id, "running").await;
-    assert_eq!(panic_row.attempt_count, 1);
+        .expect("a handler panic is not a runtime task failure");
 
     let mut connection = pool.get().await.expect("test connection");
     support::drop_durable_tables(&mut connection).await;
@@ -1002,96 +1021,68 @@ async fn heartbeat_does_not_starve_a_handler_holding_the_activity_row() {
 }
 
 #[tokio::test]
-async fn panicking_worker_is_reported_restarted_and_recovered_to_dead_letter() {
+async fn panicking_activity_is_retried_then_dead_lettered_without_stopping_the_runtime() {
     let Some(pool) = support::fresh_pool().await else {
         return;
     };
-    // Each of the two claims must reach its handler (and panic) inside its
-    // lease: `execute_claim` refuses a claim whose local lease deadline has
-    // passed, and lease recovery then consumes the attempt without a panic,
-    // so the restart budget is never exhausted. Under a parallel suite the
-    // first claim reaches its handler 10-100 ms (debug build, more with
-    // `trace-model`) after the lease is stamped, so a 100 ms lease was spent
-    // before the handler ran in about 1 of 12 suite runs. A 500 ms lease leaves
-    // that margin 5x and still expires before the restarted dispatcher's
-    // first backoff sweep (~1 s), so the timeline below is unchanged.
-    let (workflow_id, activity_id) = schedule_activity(&pool, 2, 40, 500).await;
+    let (workflow_id, activity_id) = schedule_activity(&pool, 2, 1_000, 2_000).await;
     let panic_context = Arc::new(RuntimeTestContext::default());
     panic_context.mode.store(3, Ordering::SeqCst);
     let mut config = runtime_config();
+    // Two handler panics that each failed the dispatcher would exceed this
+    // budget and stop the runtime.
     config.max_task_restarts = 1;
     let handle = runtime(pool.clone(), panic_context, "panic-runtime", config)
         .spawn()
         .await
         .expect("runtime starts");
-    let cancellation = handle.cancellation_token();
-    let completion = handle.completion_token();
-    // The second panic needs the restarted dispatcher to reconcile the expired lease and
-    // then claim the retry (fixed 1 s), and an empty dispatcher sweep backs off 1/2/5/10 s
-    // (INVARIANTS §2.3). The claim lands on the third sweep (~3 s); one missed sweep (a
-    // transient claim error, a row not yet due) moves it to the fourth (~8 s), past the
-    // old 5 s budget. Wait out the whole ladder.
-    tokio::time::timeout(Duration::from_secs(20), cancellation.cancelled())
-        .await
-        .expect("restart budget is exhausted");
-    tokio::time::timeout(Duration::from_secs(5), completion.cancelled())
-        .await
-        .expect("supervisor completion is externally observable");
-    let shutdown = handle
-        .shutdown(Duration::from_secs(1))
-        .await
-        .expect_err("panics are surfaced");
-    assert!(shutdown.errors.iter().any(|error| error.panicked));
 
-    // The panicked runtime abandoned its claim (the model's `Crash`).
-    #[cfg(feature = "trace-model")]
-    durable_workflows::trace::record_local(
+    // Both attempts panic. The retry waits out the fixed 1 s policy and an
+    // empty dispatcher sweep backs off 1/2/5/10 s (INVARIANTS section 2.3).
+    let dead_lettered = wait_for_activity_status_within(
         &pool,
-        "panic-runtime:dispatcher",
-        durable_workflows::trace::Action::new("Crash", serde_json::json!({})),
+        activity_id,
+        "dead_lettered",
+        Duration::from_secs(25),
     )
     .await;
-    let mut connection = pool.get().await.expect("test connection");
-    let expired_at = support::expired_lease_at(&mut connection).await;
-    diesel::update(durable_activity::table.find(activity_id))
-        .set(
-            durable_activity::lease_expires_at.eq(Some(DbMillis::from_database_millis(expired_at))),
-        )
-        .execute(&mut connection)
-        .await
-        .expect("expire panicked lease");
-    drop(connection);
-    let recovery = runtime(
-        pool.clone(),
-        Arc::new(RuntimeTestContext::default()),
-        "panic-recovery",
-        runtime_config(),
-    )
-    .spawn()
-    .await
-    .expect("recovery runtime starts");
-    let dead_lettered = wait_for_activity_status(&pool, activity_id, "dead_lettered").await;
     assert_eq!(dead_lettered.attempt_count, 2);
-    recovery
-        .shutdown(Duration::from_secs(1))
-        .await
-        .expect("recovery runtime drains");
+    assert_eq!(
+        dead_lettered.last_error_category.as_deref(),
+        Some(durable_workflows::ACTIVITY_PANIC_CATEGORY)
+    );
+    assert!(!handle.cancellation_token().is_cancelled());
+    assert!(!handle.completion_token().is_cancelled());
 
     let mut connection = pool.get().await.expect("test connection");
+    let attempt_outcomes = durable_activity_attempt::table
+        .filter(durable_activity_attempt::activity_id.eq(activity_id))
+        .order(durable_activity_attempt::attempt_number.asc())
+        .select(durable_activity_attempt::error_category)
+        .load::<Option<String>>(&mut connection)
+        .await
+        .expect("attempt history");
+    assert_eq!(
+        attempt_outcomes,
+        vec![
+            Some(durable_workflows::ACTIVITY_PANIC_CATEGORY.to_string()),
+            Some(durable_workflows::ACTIVITY_PANIC_CATEGORY.to_string()),
+        ]
+    );
     let blocked = durable_workflow::table
         .find(workflow_id)
         .select(durable_workflow::status)
         .first::<String>(&mut connection)
         .await
         .expect("workflow status");
-    let panic_recovery_events = durable_workflow_event::table
-        .filter(durable_workflow_event::workflow_id.eq(workflow_id))
-        .filter(durable_workflow_event::event_type.eq("activity_lease_expired"))
-        .count()
-        .get_result::<i64>(&mut connection)
-        .await
-        .expect("panic recovery history");
     assert_eq!(blocked, "blocked");
-    assert!(panic_recovery_events >= 1);
+    drop(connection);
+
+    handle
+        .shutdown(Duration::from_secs(1))
+        .await
+        .expect("handler panics are attempt failures, not runtime task failures");
+
+    let mut connection = pool.get().await.expect("test connection");
     support::drop_durable_tables(&mut connection).await;
 }

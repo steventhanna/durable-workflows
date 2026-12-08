@@ -86,7 +86,7 @@ pub use runtime::{
     ActivityClaim, ActivityWorker, ApprovalExpiryMaterializer, CoordinatorConfig, DurableRuntime,
     HealthAlertSink, RuntimeConfig, RuntimeHandle, RuntimeShutdownError, RuntimeTaskError,
     ScheduleMaterializationReport, ScheduleMaterializer, TimerMaterializer, WorkerConfig,
-    WorkflowClaim, WorkflowCoordinator,
+    WorkflowClaim, WorkflowCoordinator, ACTIVITY_PANIC_CATEGORY,
 };
 pub use schedule::{
     DurableSchedule, LocalTimeDisposition, MisfirePolicy, OverlapPolicy, ScheduleCalendar,
