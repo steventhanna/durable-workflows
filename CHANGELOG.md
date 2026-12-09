@@ -89,6 +89,14 @@ production on MySQL since August 2026.
 
 Compared with the production-internal version it was extracted from:
 
+- A panic in an activity handler is an attempt outcome, not a runtime
+  failure. The handler future is polled inside an unwind boundary, so a
+  panic becomes a retryable attempt failure with the new public category
+  `ACTIVITY_PANIC_CATEGORY` (`"panic"`): it takes the activity's retry
+  policy and dead-letters at `max_attempts`. Before, it failed the activity
+  dispatcher task, spent restart budget, and a handler that panicked on
+  every attempt could stop the whole runtime. A workflow `step` panic was
+  already caught this way (G3).
 - The supervisor restarts a failed task after an exponential backoff
   instead of a fixed delay: `restart_backoff` (default 1 s) doubling after
   each restart up to the new `RuntimeConfig::max_restart_backoff` (default

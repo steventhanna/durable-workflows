@@ -1,4 +1,6 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{any::Any, collections::HashMap, sync::Arc, time::Duration};
+
+use super::unwind::panic_message;
 
 use crate::DbMillis;
 use diesel::{
@@ -840,9 +842,7 @@ where
                                     }
                                     result = handler.poll_mut() => {
                                         execution_finished = true;
-                                        if let Err(cleanup_error) = result {
-                                            tracing::warn!(%cleanup_error, "revoked activity cleanup returned an error");
-                                        }
+                                        log_cleanup_result(&result, "revoked");
                                     }
                                 }
                             }
@@ -886,9 +886,7 @@ where
                                         tracing::warn!("revoked activity cleanup grace elapsed");
                                     }
                                     result = handler.poll_mut() => {
-                                        if let Err(cleanup_error) = result {
-                                            tracing::warn!(%cleanup_error, "revoked activity cleanup returned an error");
-                                        }
+                                        log_cleanup_result(&result, "lease lost");
                                     }
                                 }
                             }
@@ -901,9 +899,7 @@ where
                     execution_finished = true;
                     heartbeat_stop.cancel();
                     if timeout_cleanup_pending {
-                        if let Err(cleanup_error) = &result {
-                            tracing::warn!(%cleanup_error, "timed-out activity cleanup returned an error");
-                        }
+                        log_cleanup_result(&result, "timed out");
                         timeout_cleanup_pending = false;
                     }
                     if requested_outcome.is_none() && !forced_shutdown_requested {
@@ -1249,22 +1245,27 @@ fn lease_deadline_from_sample(
 mod handler {
     use std::{future::Future, pin::Pin};
 
+    use super::super::unwind::CatchUnwind;
     use super::ExecutionOutcome;
 
-    /// The only owner of one attempt's handler future.
+    /// The only owner of one attempt's handler future. It holds the future
+    /// inside the unwind boundary, so every poll of a handler catches its
+    /// panic: a panicking handler resolves to `Err(payload)` and becomes an
+    /// attempt outcome (`dispatch_outcome`), never a panic of the execution
+    /// task that would fail the dispatcher.
     pub(super) struct RunningHandler<F> {
-        future: Pin<Box<F>>,
+        future: CatchUnwind<F>,
     }
 
     impl<F: Future> RunningHandler<F> {
         pub(super) fn new(future: F) -> Self {
             Self {
-                future: Box::pin(future),
+                future: CatchUnwind::new(future),
             }
         }
 
-        pub(super) fn poll_mut(&mut self) -> Pin<&mut F> {
-            self.future.as_mut()
+        pub(super) fn poll_mut(&mut self) -> Pin<&mut CatchUnwind<F>> {
+            Pin::new(&mut self.future)
         }
 
         /// Drops the handler future, and with it any connection the handler
@@ -1312,17 +1313,52 @@ impl ExecutionOutcome {
     }
 }
 
-fn dispatch_outcome(result: Result<String, ActivityDispatchError>) -> ExecutionOutcome {
+/// What one poll of a [`handler::RunningHandler`] resolves to: the handler's
+/// result, or the payload of its panic.
+type HandlerResult = Result<Result<String, ActivityDispatchError>, Box<dyn Any + Send>>;
+
+/// The attempt outcome of a handler that returned or panicked. A panic is a
+/// retryable attempt failure (category [`ACTIVITY_PANIC_CATEGORY`]), so it
+/// takes the activity's retry policy and dead-letters at `max_attempts`, like
+/// a `step` panic takes T-C3 (G3).
+fn dispatch_outcome(result: HandlerResult) -> ExecutionOutcome {
     match result {
-        Ok(output) => ExecutionOutcome::Succeeded(output),
-        Err(ActivityDispatchError::Handler(ActivityError::Retryable { category, message })) => {
+        Ok(Ok(output)) => ExecutionOutcome::Succeeded(output),
+        Ok(Err(ActivityDispatchError::Handler(ActivityError::Retryable { category, message }))) => {
             ExecutionOutcome::Retryable(ActivityError::retryable(category, message))
         }
-        Err(ActivityDispatchError::Handler(ActivityError::Permanent { category, message })) => {
+        Ok(Err(ActivityDispatchError::Handler(ActivityError::Permanent { category, message }))) => {
             ExecutionOutcome::Permanent(ActivityError::permanent(category, message))
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             ExecutionOutcome::Permanent(ActivityError::permanent("dispatch", error.to_string()))
+        }
+        Err(payload) => {
+            let message = format!("activity handler panicked: {}", panic_message(&*payload));
+            tracing::error!(%message, "activity handler panicked; recording a retryable attempt failure");
+            ExecutionOutcome::Retryable(ActivityError::retryable(ACTIVITY_PANIC_CATEGORY, message))
+        }
+    }
+}
+
+/// The error category of an attempt whose handler panicked.
+pub const ACTIVITY_PANIC_CATEGORY: &str = "panic";
+
+/// Logs how a handler that was already being stopped (revoked, lost lease,
+/// timed out) ended. Its outcome is decided elsewhere.
+fn log_cleanup_result(result: &HandlerResult, context: &'static str) {
+    match result {
+        Ok(Ok(_)) => {}
+        Ok(Err(cleanup_error)) => {
+            tracing::warn!(%cleanup_error, context, "stopping activity handler returned an error");
+        }
+        Err(payload) => {
+            let message = panic_message(&**payload);
+            tracing::warn!(
+                panic = message,
+                context,
+                "stopping activity handler panicked"
+            );
         }
     }
 }

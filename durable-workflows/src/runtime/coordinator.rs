@@ -1,12 +1,6 @@
-use std::{
-    any::Any,
-    future::Future,
-    panic::AssertUnwindSafe,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
+
+use super::unwind::{panic_message, CatchUnwind};
 
 use crate::DbMillis;
 use diesel::{
@@ -332,7 +326,7 @@ where
         };
 
         let event_input = decode_event(&event)?;
-        let step = CatchUnwind(Box::pin(self.registry.step_stored(
+        let step = CatchUnwind::new(self.registry.step_stored(
             &claim.row.kind,
             claim.row.version,
             self.context.as_ref(),
@@ -340,7 +334,7 @@ where
             &claim.row.input_json,
             &claim.row.state_json,
             event_input,
-        )));
+        ));
         let stepped = match tokio::time::timeout(self.config.step_timeout, step).await {
             Ok(Ok(stepped)) => stepped,
             Ok(Err(payload)) => {
@@ -1471,30 +1465,6 @@ fn benign_activation_kind(error: &DurableError) -> Option<BenignActivationKind> 
         error if error.is_transient() => Some(BenignActivationKind::Transient),
         _ => None,
     }
-}
-
-/// Resolves to `Err(payload)` when polling the inner future panics.
-struct CatchUnwind<F>(Pin<Box<F>>);
-
-impl<F: Future> Future for CatchUnwind<F> {
-    type Output = Result<F::Output, Box<dyn Any + Send>>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let inner = self.0.as_mut();
-        match std::panic::catch_unwind(AssertUnwindSafe(|| inner.poll(cx))) {
-            Ok(Poll::Pending) => Poll::Pending,
-            Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
-            Err(payload) => Poll::Ready(Err(payload)),
-        }
-    }
-}
-
-fn panic_message(payload: &(dyn Any + Send)) -> &str {
-    payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("non-string panic payload")
 }
 
 fn ensure_fenced(changed: usize) -> Result<(), DurableError> {

@@ -383,7 +383,9 @@ from T-C2.
 
 ### 2.3 Activity dispatcher and executions (`src/runtime/supervisor.rs` `run_task`)
 
-Per iteration: surface a pending execution panic (task error); compute
+Per iteration: surface a pending execution-task panic (task error; a panic
+in engine code around the handler, since a handler panic is an attempt
+outcome, see below); compute
 `available = Σ local topic caps − active executions`; if 0, wait for a change;
 otherwise T-W1 and spawn one execution task per claim. Empty sweeps back off
 1/2/5/10 s with per-runtime jitter.
@@ -1232,11 +1234,21 @@ non-terminating child are stable states that need an operator.
   caught by the coordinator and recorded as a T-C3 activation failure
   (`step panicked: <message>`); it does not fail the coordinator task or
   cost restart budget (G3, fixed). A build with `panic = "abort"` still
-  aborts the process. A panic in a handler is collected by the
-  activity-execution manager and fails the dispatcher task, which counts
-  toward the restart budget (`src/runtime/supervisor.rs` `supervise`); the
-  runtime is fail-stop there by design (test
-  `panicking_worker_is_reported_restarted_and_recovered_to_dead_letter`).
+  aborts the process. A panic in an activity handler is caught the same
+  way: `handler::RunningHandler`, the only owner of an attempt's handler
+  future, holds it inside the unwind boundary (`src/runtime/unwind.rs`), so
+  a panicking handler resolves to a retryable attempt failure with category
+  `ACTIVITY_PANIC_CATEGORY` (`"panic"`, message
+  `activity handler panicked: <message>`). T-W3 records it like any
+  retryable error: the retry policy applies and the attempt at
+  `max_attempts` dead-letters. It does not fail the dispatcher, cost restart
+  budget or touch sibling executions (tests
+  `panicking_activity_is_retried_then_dead_lettered_without_stopping_the_runtime`,
+  `activity_panic_leaves_the_dispatcher_and_its_siblings_running`). A panic
+  in engine code of an execution task, outside the handler, is still
+  collected by the activity-execution manager and fails the dispatcher
+  task, which counts toward the restart budget (`src/runtime/supervisor.rs`
+  `supervise`).
 
 ### 5.4 Shutdown
 
