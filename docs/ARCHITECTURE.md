@@ -368,7 +368,13 @@ each is fenced on `status = pending`, so exactly one of them wins (S20).
   `min(cap - in_flight, local capacity, remaining batch)` rows per topic. Each
   claim runs as its own execution task with its own heartbeats, so many
   activities run at once while the topic cap still holds across processes
-  (S17, L4).
+  (S17, L4). A sweep that claims nothing sleeps for a growing idle backoff
+  (1, 2, 5, then 10 seconds). A finished execution or an activation by the
+  same runtime's coordinator ends the sleep early, and an activation also
+  starts the backoff over, so an activity that an activation just scheduled
+  is claimed on the next sweep instead of after the rest of the backoff.
+  Activities scheduled by another process, and retries whose `available_at`
+  passes while the runtime is idle, still wait for the backoff.
 - **Two clocks.** Every persisted time and every due or expiry comparison
   uses the database clock: `UTC_TIMESTAMP(3)` on MySQL,
   `clock_timestamp() AT TIME ZONE 'UTC'` on Postgres. Process time (tokio `Instant`) is only for

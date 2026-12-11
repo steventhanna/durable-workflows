@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -396,6 +396,7 @@ where
             activity_executions,
             topic_worker_limits: self.topic_worker_limits,
             activation_counters: self.activation_counters.clone(),
+            activation_wake: Notify::new(),
         });
         let completion_guard = CompletionGuard(completion.clone());
         let supervisor = tokio::spawn(async move {
@@ -506,6 +507,13 @@ struct RuntimeParts<C> {
     activity_executions: ActivityExecutionManager,
     topic_worker_limits: HashMap<String, u32>,
     activation_counters: Arc<ActivationCounters>,
+    /// Signalled by this runtime's coordinator after each activation. An
+    /// activation can schedule an activity, and an activity scheduled while
+    /// the dispatcher sleeps in its idle backoff would otherwise wait out
+    /// the rest of that sleep (up to the last backoff step) before a claim
+    /// sees it. A stored permit covers an activation that lands while the
+    /// dispatcher is claiming, so no wake is lost.
+    activation_wake: Notify,
 }
 
 type ActivityExecution = Pin<Box<dyn Future<Output = Result<(), DurableError>> + Send>>;
@@ -1204,8 +1212,9 @@ where
                 if parts.cancellation.is_cancelled() {
                     return Ok(());
                 }
-                if coordinator.activate_one().await?.is_none() {
-                    wait_for_work(&parts.cancellation, parts.config.idle_delay).await;
+                match coordinator.activate_one().await? {
+                    Some(_) => parts.activation_wake.notify_one(),
+                    None => wait_for_work(&parts.cancellation, parts.config.idle_delay).await,
                 }
             }
         }
@@ -1399,6 +1408,9 @@ where
                     tokio::select! {
                         _ = parts.cancellation.cancelled() => {},
                         result = executions.changed(&parts.cancellation) => result?,
+                        // New work, not a finished execution: start the
+                        // backoff over so the next idle wait is short again.
+                        () = parts.activation_wake.notified() => empty_sweeps = 0,
                         _ = tokio::time::sleep(delay) => {}
                     }
                 } else {
