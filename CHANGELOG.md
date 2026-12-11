@@ -89,6 +89,11 @@ production on MySQL since August 2026.
 
 Compared with the production-internal version it was extracted from:
 
+- An activation by a runtime's coordinator wakes that runtime's activity
+  dispatcher and starts its idle backoff over. Before, an activity scheduled
+  while the dispatcher slept waited out the rest of the sleep, up to 10
+  seconds, and a chain of workflows that each schedule one activity paid
+  part of a backoff step at every link. No public API change.
 - A panic in an activity handler is an attempt outcome, not a runtime
   failure. The handler future is polled inside an unwind boundary, so a
   panic becomes a retryable attempt failure with the new public category
