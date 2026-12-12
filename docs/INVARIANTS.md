@@ -287,6 +287,15 @@ naming the task, the `reason` and the last error, and fires
 `RuntimeHandle::completion_token`.
 Startup checks readiness and topic caps before any claim (`DurableRuntime::spawn`).
 
+Health scans are read-only and deliver each successful report to the configured
+sink. Reports contain outstanding terminal records for inventory. Exhausted
+activations and activity dead letters log at their fenced commit boundaries,
+including activity lease exhaustion and quarantine. Successful workflow
+restarts and activity replacements log with both record IDs after completion
+commits. These logs are best-effort diagnostics. The committed rows and workflow
+history provide durable evidence even if the process stops at commit. This
+reporting rule does not change any modeled transition.
+
 ### 2.2 Coordinator (`run_task` Coordinator, `src/runtime/supervisor.rs`)
 
 Per iteration: `activate_one` (`src/runtime/coordinator.rs`). If no

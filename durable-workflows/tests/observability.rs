@@ -10,17 +10,19 @@ use std::{
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::RunQueryDsl;
 use durable_workflows::{
+    admin::{AdminControlService, Operator},
     observability::{
-        emit_schedule_materialization_alert, lease_fingerprint, HealthAlert, HealthScanner,
-        HealthScannerConfig,
+        emit_schedule_materialization_alert, lease_fingerprint, HealthAlert, HealthScanReport,
+        HealthScanner, HealthScannerConfig,
     },
     persistence::NewActivityRow,
     schema::{durable_activity, durable_workflow},
-    ActivityContext, ActivityError, ActivityHandler, ActivityRegistry, ActivityTopic,
-    ActivityWorker, CoordinatorConfig, DurableActivity, DurableError, DurableStore,
-    DurableWorkflow, MisfirePolicy, OverlapPolicy, RetryPolicy, ScheduleDefinitionMetadata,
-    StartOptions, TopicRegistry, WorkerConfig, WorkflowContext, WorkflowCoordinator, WorkflowError,
-    WorkflowEvent, WorkflowHandler, WorkflowRegistry, WorkflowTransition,
+    ActivityCommand, ActivityContext, ActivityError, ActivityHandler, ActivityRegistry,
+    ActivityTopic, ActivityWorker, CoordinatorConfig, DurableActivity, DurableError,
+    DurableRuntime, DurableStore, DurableWorkflow, MisfirePolicy, OverlapPolicy, RetryPolicy,
+    RuntimeConfig, ScheduleDefinitionMetadata, StartOptions, TopicRegistry, WorkerConfig,
+    WorkflowContext, WorkflowCoordinator, WorkflowError, WorkflowEvent, WorkflowHandler,
+    WorkflowRegistry, WorkflowTransition,
 };
 use tracing_subscriber::fmt::{format::FmtSpan, MakeWriter};
 
@@ -48,9 +50,22 @@ impl WorkflowHandler for SecretWorkflow {
         &self,
         _context: WorkflowContext<'_, Self::Context>,
         state: Self::State,
-        _event: WorkflowEvent,
+        event: WorkflowEvent,
     ) -> Result<WorkflowTransition<Self::State, Self::Approval, Self::Output>, WorkflowError> {
-        Ok(WorkflowTransition::Complete { output: state })
+        match (state.as_str(), event) {
+            ("customer-secret-activation-failure", _) => Err(WorkflowError::new("fixture", state)),
+            ("customer-secret-dead-letter", WorkflowEvent::Started) => {
+                let activity = ActivityCommand::new(
+                    &SecretActivity {
+                        customer_secret: state.clone(),
+                    },
+                    Some("fixture-operation".to_string()),
+                )
+                .expect("activity command");
+                Ok(WorkflowTransition::RunActivity { state, activity })
+            }
+            _ => Ok(WorkflowTransition::Complete { output: state }),
+        }
     }
 }
 
@@ -100,6 +115,9 @@ impl ActivityHandler for SecretActivity {
         &self,
         _context: ActivityContext<'_, Self::Context>,
     ) -> Result<Self::Output, ActivityError> {
+        if self.customer_secret == "customer-secret-dead-letter" {
+            return Err(ActivityError::permanent("fixture", &self.customer_secret));
+        }
         Ok(())
     }
 }
@@ -243,6 +261,8 @@ async fn health_scan_classifies_bounded_identifier_only_alerts_and_redacts_paylo
     let logs = buffer.contents();
     assert!(logs.contains("durable workflow health alert"));
     assert!(logs.contains(&stale_workflow.to_string()));
+    assert!(!logs.contains("activation_exhausted"));
+    assert!(!logs.contains("activity_dead_lettered"));
     for prohibited in [
         "customer-secret-workflow",
         "customer-secret-exhausted",
@@ -254,6 +274,205 @@ async fn health_scan_classifies_bounded_identifier_only_alerts_and_redacts_paylo
     ] {
         assert!(!logs.contains(prohibited), "logs exposed {prohibited}");
     }
+}
+
+#[tokio::test]
+async fn terminal_failures_log_at_commit_and_recoveries_identify_the_replacements() {
+    let Some(pool) = support::fresh_pool().await else {
+        return;
+    };
+    let store = DurableStore::new(pool.clone());
+    let mut workflows = WorkflowRegistry::new();
+    workflows
+        .register::<SecretWorkflow>()
+        .expect("workflow definition");
+    let workflows = Arc::new(workflows);
+    let activities = Arc::new(
+        durable_workflows::register_durable_activities!(() ; SecretActivity).expect("activities"),
+    );
+    let topics = Arc::new(
+        durable_workflows::register_durable_topics!(ObservabilityTopic::External).expect("topics"),
+    );
+    let mut coordinator = WorkflowCoordinator::new(
+        pool.clone(),
+        Arc::new(()),
+        workflows.clone(),
+        activities.clone(),
+        "terminal-coordinator",
+        CoordinatorConfig::default().with_max_activation_attempts(1),
+    )
+    .expect("coordinator");
+    let worker = ActivityWorker::new(
+        pool.clone(),
+        Arc::new(()),
+        activities.clone(),
+        topics.clone(),
+        "terminal-worker",
+        WorkerConfig::default(),
+    )
+    .expect("worker");
+
+    let buffer = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_target(false)
+        .with_writer(buffer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let failed_id = store
+        .start(
+            &SecretWorkflow {
+                customer_secret: "customer-secret-activation-failure".to_string(),
+            },
+            StartOptions::default(),
+        )
+        .await
+        .expect("activation fixture starts")
+        .workflow_id;
+    coordinator
+        .activate_one()
+        .await
+        .expect("activation fails terminally");
+    let blocked_id = store
+        .start(
+            &SecretWorkflow {
+                customer_secret: "customer-secret-dead-letter".to_string(),
+            },
+            StartOptions::default(),
+        )
+        .await
+        .expect("activity fixture starts")
+        .workflow_id;
+    coordinator
+        .activate_one()
+        .await
+        .expect("activation schedules activity");
+    let topic = ObservabilityTopic::External.key();
+    let dead_id = worker
+        .run_one(topic)
+        .await
+        .expect("activity fails terminally")
+        .expect("claimed");
+
+    for _ in 0..2 {
+        // Independent scanners have no shared process cache.
+        let scanner = HealthScanner::new(
+            pool.clone(),
+            workflows.clone(),
+            activities.clone(),
+            topics.clone(),
+            HealthScannerConfig::default(),
+        )
+        .expect("scanner");
+        let report = scanner
+            .scan_once(DbMillis::from_database_millis(support::db_now(&pool).await))
+            .await
+            .expect("health scan");
+        assert!(report.alerts.iter().any(|alert| matches!(alert,
+            HealthAlert::ActivationExhausted { workflow_id, .. } if *workflow_id == failed_id
+        )));
+        assert!(report.alerts.iter().any(|alert| matches!(alert,
+            HealthAlert::ActivityDeadLettered { activity_id, .. } if *activity_id == dead_id
+        )));
+        report.emit();
+    }
+
+    let (scans, mut reports) = tokio::sync::mpsc::unbounded_channel();
+    let runtime = DurableRuntime::new(
+        pool.clone(),
+        Arc::new(()),
+        workflows.clone(),
+        activities.clone(),
+        topics.clone(),
+        "terminal-observability-runtime",
+        RuntimeConfig::default().with_health_scan_interval(Duration::from_millis(50)),
+    )
+    .expect("runtime")
+    .with_health_alert_sink(Arc::new(move |report: &HealthScanReport| {
+        scans.send(report.clone()).expect("health receiver is live");
+    }))
+    .spawn()
+    .await
+    .expect("runtime starts with outstanding terminal work");
+    for _ in 0..2 {
+        let report = tokio::time::timeout(Duration::from_secs(5), reports.recv())
+            .await
+            .expect("health scan remains live")
+            .expect("health sink remains live");
+        assert!(report.alerts.iter().any(|alert| matches!(alert,
+            HealthAlert::ActivityDeadLettered { activity_id, .. } if *activity_id == dead_id
+        )));
+    }
+    runtime
+        .shutdown(Duration::from_secs(5))
+        .await
+        .expect("runtime stops");
+
+    let admin = AdminControlService::new(pool.clone(), workflows.clone(), activities.clone());
+    let operator = Operator::new("fixture", "verify recovery").expect("operator");
+    let recovery_input = r#"{"customer_secret":"customer-secret-recovered"}"#;
+    let restarted = admin
+        .correct_and_restart_workflow(failed_id, recovery_input, &operator)
+        .await
+        .expect("restart")
+        .workflow_id;
+    let replacement = admin
+        .correct_and_retry_activity(dead_id, recovery_input, &operator)
+        .await
+        .expect("replace")
+        .activity_id;
+    assert!(!buffer.contents().contains("succeeded"));
+    coordinator.activate_one().await.expect("restart succeeds");
+    assert_eq!(
+        worker.run_one(topic).await.expect("replacement succeeds"),
+        Some(replacement)
+    );
+
+    let scanner = HealthScanner::new(
+        pool.clone(),
+        workflows,
+        activities,
+        topics,
+        HealthScannerConfig::default(),
+    )
+    .expect("scanner");
+    let report = scanner
+        .scan_once(DbMillis::from_database_millis(support::db_now(&pool).await))
+        .await
+        .expect("health scan after recovery");
+    assert!(!report.alerts.iter().any(|alert| matches!(alert,
+        HealthAlert::ActivityDeadLettered { activity_id, .. } if *activity_id == dead_id
+    )));
+    report.emit();
+
+    let logs = buffer.contents();
+    let activation: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("activation_exhausted"))
+        .collect();
+    assert_eq!(activation.len(), 1);
+    assert!(activation[0].contains(&format!("workflow_id={failed_id}")));
+    let activity: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("activity_dead_lettered"))
+        .collect();
+    assert_eq!(activity.len(), 1);
+    assert!(activity[0].contains(&format!("activity_id={dead_id}")));
+    assert!(activity[0].contains(&format!("workflow_id={blocked_id}")));
+    let workflow_recovery = logs
+        .lines()
+        .find(|line| line.contains("durable workflow restart succeeded"))
+        .expect("workflow recovery log");
+    assert!(workflow_recovery.contains(&format!("workflow_id={restarted}")));
+    assert!(workflow_recovery.contains(&format!("previous_workflow_id={failed_id}")));
+    let activity_recovery = logs
+        .lines()
+        .find(|line| line.contains("durable activity replacement succeeded"))
+        .expect("activity recovery log");
+    assert!(activity_recovery.contains(&format!("activity_id={replacement}")));
+    assert!(activity_recovery.contains(&format!("replaced_activity_id={dead_id}")));
+    assert!(!logs.contains("customer-secret"));
 }
 
 #[test]

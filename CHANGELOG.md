@@ -12,6 +12,12 @@ Initial public release, to be tagged 0.1.0, of `durable-workflows` and
 `durable-workflows-macros`, extracted from an engine that has run in
 production on MySQL since August 2026.
 
+### Fixed
+
+- Emit exhausted activation and activity dead-letter errors when the runtime
+  commits those outcomes. Health reports still include outstanding failures.
+  Successful restart and replacement completions log their lineage.
+
 ### Added
 
 - Journaled workflows written as `async fn` with `#[durable_flow]`, and

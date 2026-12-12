@@ -614,6 +614,15 @@ where
         event: WorkflowEventRow,
         transition: StoredTransition,
     ) -> Result<(), DurableError> {
+        let completed_restart = match transition {
+            StoredTransition::Complete { .. } => claim.row.restarted_from_workflow_id,
+            StoredTransition::Continue { .. }
+            | StoredTransition::SleepUntil { .. }
+            | StoredTransition::WaitForApproval { .. }
+            | StoredTransition::RunActivity { .. }
+            | StoredTransition::RunChild { .. } => None,
+        };
+        let workflow_id = claim.workflow_id();
         let mut connection = self.pool.get().await?;
         let config = self.config;
         let actor = self.worker_id.as_str();
@@ -636,14 +645,22 @@ where
         .await;
         drop(connection);
         self.record_fence_miss(fence, &result).await;
-        result
+        result?;
+        if let Some(previous_workflow_id) = completed_restart {
+            tracing::info!(
+                workflow_id = workflow_id.get(),
+                previous_workflow_id = previous_workflow_id.get(),
+                "durable workflow restart succeeded"
+            );
+        }
+        Ok(())
     }
 
     /// `CoordFenceMiss`: T-C2 or T-C3 lost its fence and rolled back.
-    async fn record_fence_miss(
+    async fn record_fence_miss<T>(
         &self,
         (workflow_id, token): (WorkflowId, String),
-        result: &Result<(), DurableError>,
+        result: &Result<T, DurableError>,
     ) {
         if crate::trace::ENABLED && matches!(result, Err(DurableError::FencedWrite)) {
             crate::trace::record_local(
@@ -764,13 +781,23 @@ where
                     )
                     .await?;
                 }
-                Ok(trace.commit(()))
+                Ok(trace
+                    .commit(exhausted.then(|| (current.id, current.kind.clone(), current.version))))
             },
         )
         .await;
         drop(connection);
         self.record_fence_miss(fence, &result).await;
-        result
+        if let Some((workflow_id, kind, version)) = result? {
+            tracing::error!(
+                alert_kind = "activation_exhausted",
+                workflow_id = workflow_id.get(),
+                definition_kind = %kind,
+                definition_version = version,
+                "durable workflow health alert"
+            );
+        }
+        Ok(())
     }
 }
 
