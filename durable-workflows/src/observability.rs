@@ -6,7 +6,9 @@ use std::{
     time::Duration,
 };
 
-use diesel::{BoolExpressionMethods, ExpressionMethods, QueryDsl};
+use diesel::{
+    dsl::case_when, BoolExpressionMethods, ExpressionMethods, NullableExpressionMethods, QueryDsl,
+};
 use diesel_async::RunQueryDsl;
 
 use crate::{
@@ -416,65 +418,72 @@ where
             });
         }
 
+        // MySQL can discover the distinct leading keys with a loose index scan.
+        // Use the saved topics, including those absent from the runtime registry,
+        // to let both reads seek into the claim index by topic and status.
+        #[cfg(feature = "mysql")]
+        let activity_topics = durable_activity::table
+            .select(durable_activity::topic)
+            .distinct()
+            .load::<String>(&mut connection)
+            .await?;
+
+        let (successor, root) = diesel::alias!(
+            durable_activity as successful_successor,
+            durable_activity as successful_root,
+        );
+        let effective_root = case_when(
+            durable_activity::root_activity_id.is_null(),
+            durable_activity::id.nullable(),
+        )
+        .otherwise(durable_activity::root_activity_id);
+        // Use scalar lookups so MySQL probes each candidate root instead of
+        // materializing a set from the entire succeeded population.
+        let successful_successor = successor
+            .filter(
+                successor
+                    .field(durable_activity::root_activity_id)
+                    .eq(effective_root),
+            )
+            .filter(
+                successor
+                    .field(durable_activity::status)
+                    .eq(ActivityStatus::Succeeded),
+            )
+            .select(successor.field(durable_activity::id))
+            .single_value();
+        let successful_root = root
+            .filter(
+                root.field(durable_activity::id)
+                    .nullable()
+                    .eq(effective_root),
+            )
+            .filter(root.field(durable_activity::root_activity_id).is_null())
+            .filter(
+                root.field(durable_activity::status)
+                    .eq(ActivityStatus::Succeeded),
+            )
+            .select(root.field(durable_activity::id))
+            .single_value();
         let dead_letters = durable_activity::table
             .filter(durable_activity::status.eq(ActivityStatus::DeadLettered))
+            .filter(successful_successor.is_null())
+            .filter(successful_root.is_null());
+        #[cfg(feature = "mysql")]
+        let dead_letters = dead_letters.filter(durable_activity::topic.eq_any(&activity_topics));
+        let dead_letters = dead_letters
             .order(durable_activity::id.asc())
+            .limit(limit)
             .select((
                 durable_activity::id,
-                durable_activity::root_activity_id,
                 durable_activity::workflow_id,
                 durable_activity::kind,
                 durable_activity::version,
                 durable_activity::topic,
             ))
-            .load::<(
-                ActivityId,
-                Option<ActivityId>,
-                WorkflowId,
-                String,
-                i32,
-                String,
-            )>(&mut connection)
+            .load::<(ActivityId, WorkflowId, String, i32, String)>(&mut connection)
             .await?;
-
-        // A dead-lettered activity may already have a resolved successor via the
-        // replacement chain (see `replaces_activity_id`); every activity in a chain
-        // shares the same `root_activity_id` (or is the root itself). The activity's
-        // own `status` column never changes once dead-lettered, so we must check the
-        // chain here rather than trust `status` alone, or every scan re-alerts on
-        // issues that were already fixed by a successful retry.
-        let candidate_roots: Vec<ActivityId> = dead_letters
-            .iter()
-            .map(|(id, root_activity_id, ..)| root_activity_id.unwrap_or(*id))
-            .collect();
-        let resolved_roots: std::collections::HashSet<ActivityId> = if candidate_roots.is_empty() {
-            std::collections::HashSet::new()
-        } else {
-            durable_activity::table
-                .filter(durable_activity::status.eq(ActivityStatus::Succeeded))
-                .filter(
-                    durable_activity::root_activity_id
-                        .eq_any(&candidate_roots)
-                        .or(durable_activity::id.eq_any(&candidate_roots)),
-                )
-                .select((durable_activity::id, durable_activity::root_activity_id))
-                .load::<(ActivityId, Option<ActivityId>)>(&mut connection)
-                .await?
-                .into_iter()
-                .map(|(id, root_activity_id)| root_activity_id.unwrap_or(id))
-                .collect()
-        };
-
-        let mut unresolved = 0usize;
-        for (id, root_activity_id, workflow_id, kind, version, topic) in dead_letters {
-            let effective_root = root_activity_id.unwrap_or(id);
-            if resolved_roots.contains(&effective_root) {
-                continue;
-            }
-            if unresolved >= limit as usize {
-                break;
-            }
-            unresolved += 1;
+        for (id, workflow_id, kind, version, topic) in dead_letters {
             alerts.push(HealthAlert::ActivityDeadLettered {
                 activity_id: id,
                 workflow_id,
@@ -514,7 +523,11 @@ where
                 durable_activity::lease_expires_at
                     .le(stale_before)
                     .or(durable_activity::lease_expires_at.is_null()),
-            )
+            );
+        #[cfg(feature = "mysql")]
+        let stale_activities =
+            stale_activities.filter(durable_activity::topic.eq_any(&activity_topics));
+        let stale_activities = stale_activities
             .order(durable_activity::id.asc())
             .limit(limit)
             .select((

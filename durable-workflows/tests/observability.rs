@@ -277,6 +277,100 @@ async fn health_scan_classifies_bounded_identifier_only_alerts_and_redacts_paylo
 }
 
 #[tokio::test]
+async fn health_scan_caps_after_resolving_replacements_and_includes_unregistered_topics() {
+    let Some(pool) = support::fresh_pool().await else {
+        return;
+    };
+    let workflow = DurableStore::new(pool.clone())
+        .start(
+            &SecretWorkflow {
+                customer_secret: "health-scan-fixture".to_string(),
+            },
+            StartOptions::default(),
+        )
+        .await
+        .expect("workflow")
+        .workflow_id;
+    let now = support::db_now(&pool).await;
+    let mut connection = pool.get().await.expect("connection");
+    let mut expired = activity_row(workflow, 4, "running", now - 60_000);
+    expired.topic = "unregistered_health_topic".to_string();
+    let mut fresh = activity_row(workflow, 5, "running", now - 59_999);
+    fresh.topic = expired.topic.clone();
+    diesel::insert_into(durable_activity::table)
+        .values([
+            activity_row(workflow, 1, "dead_lettered", now),
+            activity_row(workflow, 2, "dead_lettered", now),
+            activity_row(workflow, 3, "dead_lettered", now),
+            expired,
+            fresh,
+        ])
+        .execute(&mut connection)
+        .await
+        .expect("activity candidates");
+    let ids = durable_activity::table
+        .filter(durable_activity::workflow_id.eq(workflow))
+        .order(durable_activity::command_sequence.asc())
+        .select(durable_activity::id)
+        .load::<durable_workflows::ActivityId>(&mut connection)
+        .await
+        .expect("candidate IDs");
+    let mut recovered = activity_row(workflow, 1, "succeeded", now);
+    recovered.replacement_number = 1;
+    recovered.root_activity_id = Some(ids[0]);
+    recovered.replaces_activity_id = Some(ids[0]);
+    diesel::insert_into(durable_activity::table)
+        .values(&recovered)
+        .execute(&mut connection)
+        .await
+        .expect("first recovery");
+    drop(connection);
+
+    let scanner = HealthScanner::new(
+        pool.clone(),
+        Arc::new(WorkflowRegistry::<()>::new()),
+        Arc::new(ActivityRegistry::<()>::new()),
+        Arc::new(TopicRegistry::new()),
+        HealthScannerConfig::default()
+            .with_stale_after(Duration::from_secs(60))
+            .with_max_alerts_per_kind(1),
+    )
+    .expect("scanner");
+    let scan = async || {
+        scanner
+            .scan_once(DbMillis::from_database_millis(now))
+            .await
+            .expect("health scan")
+            .alerts
+            .into_iter()
+            .filter_map(|alert| match alert {
+                HealthAlert::ActivityDeadLettered { activity_id, .. }
+                | HealthAlert::StaleActivity { activity_id, .. } => Some(activity_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(scan().await, [ids[1], ids[3]]);
+
+    recovered.command_sequence = 2;
+    recovered.root_activity_id = Some(ids[1]);
+    recovered.replaces_activity_id = Some(ids[1]);
+    let mut connection = pool.get().await.expect("connection");
+    diesel::insert_into(durable_activity::table)
+        .values(&recovered)
+        .execute(&mut connection)
+        .await
+        .expect("second recovery");
+    diesel::update(durable_activity::table.find(ids[3]))
+        .set(durable_activity::lease_expires_at.eq(Some(DbMillis::from_database_millis(now))))
+        .execute(&mut connection)
+        .await
+        .expect("lease renewal");
+    drop(connection);
+    assert_eq!(scan().await, [ids[2]]);
+}
+
+#[tokio::test]
 async fn terminal_failures_log_at_commit_and_recoveries_identify_the_replacements() {
     let Some(pool) = support::fresh_pool().await else {
         return;

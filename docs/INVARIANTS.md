@@ -257,6 +257,12 @@ registry (`INSERT IGNORE`) and must match the registered cap
 
 ### 2.1 Supervisor (`src/runtime/supervisor.rs`)
 
+The activity health inventory is a read-only report. It applies the per-kind
+alert cap in activity-ID order after excluding dead-lettered rows whose
+replacement chain contains a success. A stale activity is a lease holder whose
+lease has expired by the scan cutoff or whose lease expiry is missing.
+The inventory includes saved topics even when no definition is registered.
+
 One runtime spawns these tasks (`supervise`): activity-execution collector,
 coordinator (one sequential loop), health (read-only), timer, approval-expiry,
 one task per schedule key, and the activity dispatcher. Any task that returns
