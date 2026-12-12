@@ -17,10 +17,10 @@ use durable_workflows::{
         durable_activity, durable_activity_attempt, durable_progress_event, durable_workflow,
         durable_workflow_event,
     },
-    ActivityContext, ActivityError, ActivityHandler, ActivityTopic, DurableActivity, DurableError,
-    DurableStore, DurableWorkflow, ProgressEvent, ProgressReportOutcome, RetryPolicy, StartOptions,
-    WorkerConfig, WorkflowContext, WorkflowError, WorkflowEvent, WorkflowHandler,
-    WorkflowTransition,
+    ActivityContext, ActivityError, ActivityHandler, ActivityTiming, ActivityTopic,
+    DurableActivity, DurableError, DurableStore, DurableWorkflow, ProgressEvent,
+    ProgressReportOutcome, RetryPolicy, StartOptions, WorkerConfig, WorkflowContext, WorkflowError,
+    WorkflowEvent, WorkflowHandler, WorkflowTransition,
 };
 
 #[derive(Clone, Copy)]
@@ -358,6 +358,76 @@ fn worker_defaults_bound_heartbeats_and_shutdown() {
     let config = WorkerConfig::default();
     assert!(config.heartbeat_interval > Duration::ZERO);
     assert!(config.shutdown_grace > Duration::ZERO);
+}
+
+#[test]
+fn activity_timing_requires_valid_millisecond_bounds() {
+    assert!(ActivityTiming::new(Duration::ZERO, Duration::from_secs(1)).is_none());
+    assert!(ActivityTiming::new(Duration::from_nanos(1), Duration::from_secs(1)).is_none());
+    assert!(ActivityTiming::new(Duration::from_secs(2), Duration::from_secs(1)).is_none());
+    assert!(ActivityTiming::new(Duration::from_secs(1), Duration::from_secs(1)).is_none());
+    assert!(ActivityTiming::new(Duration::from_secs(1), Duration::MAX).is_none());
+}
+
+#[tokio::test]
+async fn opt_in_claim_timing_uses_the_payload_and_keeps_the_stored_command() {
+    let Some(pool) = support::fresh_pool().await else {
+        return;
+    };
+    let (_, upgraded) = schedule_activity(&pool, "external", 1, 60, 1_500).await;
+    let (_, ordinary) = schedule_activity(&pool, "external", 1, 60, 1_500).await;
+    let mut connection = pool.get().await.expect("test connection");
+    diesel::update(durable_activity::table.find(ordinary))
+        .set(durable_activity::payload_json.eq(r#"{"value":20}"#))
+        .execute(&mut connection)
+        .await
+        .expect("ordinary payload");
+    drop(connection);
+
+    let context = Arc::new(TestContext::default());
+    context.mode.store(3, Ordering::SeqCst);
+    let mut activities = durable_workflows::ActivityRegistry::new();
+    activities
+        .register_with_claim_timing::<TestActivity>(|activity, saved| {
+            if activity.value != 21 || saved.timeout() != Duration::from_millis(60) {
+                return None;
+            }
+            ActivityTiming::new(Duration::from_secs(1), Duration::from_secs(2))
+        })
+        .expect("activity registration");
+    let topics =
+        durable_workflows::register_durable_topics!(Topics::External).expect("topic registry");
+    let worker = durable_workflows::ActivityWorker::new(
+        pool.clone(),
+        context,
+        Arc::new(activities),
+        Arc::new(topics),
+        "timing-worker",
+        WorkerConfig::default().with_heartbeat_interval(Duration::from_millis(10)),
+    )
+    .expect("worker");
+    assert_eq!(worker.run_one("external").await.unwrap(), Some(upgraded));
+    assert_eq!(worker.run_one("external").await.unwrap(), Some(ordinary));
+
+    let mut connection = pool.get().await.expect("test connection");
+    let rows = durable_activity::table
+        .order(durable_activity::id.asc())
+        .select(ActivityRow::as_select())
+        .load::<ActivityRow>(&mut connection)
+        .await
+        .expect("activity outcomes");
+    assert_eq!(rows[0].status.as_str(), "succeeded");
+    assert_eq!(rows[1].status.as_str(), "dead_lettered");
+    assert_eq!(rows[1].last_error_category.as_deref(), Some("timeout"));
+    for row in rows {
+        assert_eq!((row.timeout_millis, row.lease_duration_millis), (60, 1_500));
+        assert_eq!((row.attempt_count, row.max_attempts), (1, 1));
+        assert_eq!(
+            row.operation_key,
+            Some(format!("activity-{}", row.workflow_id))
+        );
+    }
+    support::drop_durable_tables(&mut connection).await;
 }
 
 #[tokio::test]

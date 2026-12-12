@@ -8,7 +8,7 @@ use crate::{
     error::ensure_size,
     persistence::{NewTopicLockRow, TopicLockRow},
     schema::durable_topic_lock,
-    ActivityContext, ActivityError, ActivityHandler, ActivityTopic, DefinitionKey,
+    ActivityContext, ActivityError, ActivityHandler, ActivityTiming, ActivityTopic, DefinitionKey,
     DurableConnection, DurableError, WorkflowContext, WorkflowError, WorkflowEvent,
     WorkflowHandler, WorkflowTransition, MAX_EVENT_METADATA_BYTES, MAX_INPUT_STATE_PAYLOAD_BYTES,
     MAX_OUTPUT_BYTES,
@@ -315,6 +315,8 @@ where
 /// Object-safe form of [`ActivityHandler`], stored as `Arc<dyn ..>`. The
 /// adapter boxes the handler's future here, once per call.
 trait ErasedActivityHandler<C>: Send + Sync {
+    fn claim_timing(&self, payload_json: &str, saved: ActivityTiming) -> ActivityTiming;
+
     fn execute_stored<'a>(
         &'a self,
         context: ActivityContext<'a, C>,
@@ -328,13 +330,26 @@ trait ErasedActivityHandler<C>: Send + Sync {
     ) -> Result<crate::ActivityCommand, DurableError>;
 }
 
-struct ActivityAdapter<A>(PhantomData<A>);
+type ClaimTimingSelector<A> = fn(&A, ActivityTiming) -> Option<ActivityTiming>;
+
+struct ActivityAdapter<A> {
+    claim_timing: Option<ClaimTimingSelector<A>>,
+}
 
 impl<C, A> ErasedActivityHandler<C> for ActivityAdapter<A>
 where
     C: Send + Sync + 'static,
     A: ActivityHandler<Context = C>,
 {
+    fn claim_timing(&self, payload_json: &str, saved: ActivityTiming) -> ActivityTiming {
+        self.claim_timing
+            .and_then(|select| {
+                let activity = deserialize_request::<A>("activity payload", payload_json).ok()?;
+                select(&activity, saved)
+            })
+            .unwrap_or(saved)
+    }
+
     fn execute_stored<'a>(
         &'a self,
         context: ActivityContext<'a, C>,
@@ -383,6 +398,30 @@ where
     where
         A: ActivityHandler<Context = C>,
     {
+        self.register_adapter::<A>(ActivityAdapter { claim_timing: None })
+    }
+
+    /// Opt in to choosing effective timing for an activity when the worker claims it.
+    /// The selector runs inside the claim transaction and must be fast and side-effect free.
+    /// It receives only successfully decoded payloads and valid stored timing. Returning
+    /// `None` keeps the stored timing. An invalid payload follows normal dispatch handling.
+    /// The selection applies only to this attempt and leaves the stored command intact.
+    pub fn register_with_claim_timing<A>(
+        &mut self,
+        select: fn(&A, ActivityTiming) -> Option<ActivityTiming>,
+    ) -> Result<(), DurableError>
+    where
+        A: ActivityHandler<Context = C>,
+    {
+        self.register_adapter::<A>(ActivityAdapter {
+            claim_timing: Some(select),
+        })
+    }
+
+    fn register_adapter<A>(&mut self, adapter: ActivityAdapter<A>) -> Result<(), DurableError>
+    where
+        A: ActivityHandler<Context = C>,
+    {
         validate_definition(A::KIND, A::VERSION)?;
         let key = DefinitionKey::new(A::KIND, A::VERSION);
         if self.definitions.contains_key(&key) {
@@ -392,9 +431,20 @@ where
             });
         }
         self.topics.insert(key.clone(), A::topic().key().to_owned());
-        self.definitions
-            .insert(key, Arc::new(ActivityAdapter::<A>(PhantomData)));
+        self.definitions.insert(key, Arc::new(adapter));
         Ok(())
+    }
+
+    pub(crate) fn claim_timing(
+        &self,
+        kind: &str,
+        version: i32,
+        payload_json: &str,
+        saved: ActivityTiming,
+    ) -> Result<ActivityTiming, DurableError> {
+        Ok(self
+            .activity_definition(kind, version)?
+            .claim_timing(payload_json, saved))
     }
 
     pub fn contains(&self, kind: &str, version: i32) -> bool {

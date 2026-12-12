@@ -21,8 +21,8 @@ use crate::{
     store::close_attempt,
     tx::{self, Declared, Locked, Step, Trace, Tx, TxScope, Undeclared},
     ActivityContext, ActivityDispatchError, ActivityError, ActivityId, ActivityRegistry,
-    ActivityResult, DurableError, DurablePool, ProgressReporter, RetryPolicy, ScheduleRunId,
-    TopicRegistry, WorkflowEvent, WorkflowId,
+    ActivityResult, ActivityTiming, DurableError, DurablePool, ProgressReporter, RetryPolicy,
+    ScheduleRunId, TopicRegistry, WorkflowEvent, WorkflowId,
 };
 
 /// T-W3 writes of a handler outcome. Only a `running` row takes one;
@@ -94,6 +94,7 @@ pub struct ActivityClaim {
     attempt_number: i32,
     lease_token: String,
     lease_deadline: tokio::time::Instant,
+    timing: ActivityTiming,
     /// The row's `retry_policy_json`, decoded (and bounds-checked) at claim.
     retry_policy: RetryPolicy,
 }
@@ -579,7 +580,9 @@ where
             }
             return Ok(None);
         }
-        if row.timeout_millis <= 0 || row.lease_duration_millis <= row.timeout_millis {
+        let Some(saved_timing) =
+            ActivityTiming::from_stored(row.timeout_millis, row.lease_duration_millis)
+        else {
             let message = format!("activity {} has invalid timeout or lease bounds", row.id);
             quarantine_candidate(connection, row.as_ref(), "invalid_bounds", &message, now).await?;
             if crate::trace::ENABLED {
@@ -589,7 +592,7 @@ where
                 }));
             }
             return Ok(None);
-        }
+        };
         let retry_policy = match serde_json::from_str::<RetryPolicy>(&row.retry_policy_json) {
             Ok(retry_policy) => retry_policy,
             Err(error) => {
@@ -605,6 +608,12 @@ where
                 return Ok(None);
             }
         };
+        let timing = self.activities.claim_timing(
+            &row.kind,
+            row.version,
+            &row.payload_json,
+            saved_timing,
+        )?;
         let mut row = row.into_row();
         let attempt_number = row
             .attempt_count
@@ -612,7 +621,7 @@ where
             .ok_or_else(|| DurableError::InvalidState("activity attempt overflow".to_string()))?;
         let lease_token = uuid::Uuid::new_v4().to_string();
         let lease_expires_at = now
-            .checked_plus_millis(row.lease_duration_millis)
+            .checked_plus_millis(timing.lease_millis())
             .ok_or_else(|| {
                 DurableError::InvalidState("activity lease timestamp overflow".to_string())
             })?;
@@ -657,9 +666,10 @@ where
         row.lease_owner = Some(worker_id.to_string());
         row.lease_expires_at = Some(lease_expires_at);
         let lease_deadline =
-            lease_deadline_from_sample(lease_sample_started, row.lease_duration_millis)?;
+            lease_deadline_from_sample(lease_sample_started, timing.lease_millis())?;
         Ok(Some(ActivityClaim {
             lease_deadline,
+            timing,
             row,
             schedule_run_id,
             attempt_number,
@@ -715,7 +725,7 @@ where
             record_execution_step(&self.pool, &self.worker_id, &claim, "LocalDeadline", None).await;
             return Err(DurableError::FencedWrite);
         }
-        let lease_duration = duration_from_millis(claim.row.lease_duration_millis)?;
+        let lease_duration = claim.timing.lease();
         let heartbeat_interval = self
             .config
             .heartbeat_interval
@@ -752,7 +762,7 @@ where
             context,
             &claim.row.payload_json,
         ));
-        let timeout = tokio::time::sleep(duration_from_millis(claim.row.timeout_millis)?);
+        let timeout = tokio::time::sleep(claim.timing.timeout());
         tokio::pin!(timeout);
         let shutdown_deadline = tokio::time::sleep(self.config.shutdown_grace);
         tokio::pin!(shutdown_deadline);
@@ -1139,7 +1149,7 @@ async fn heartbeat_once(
             let lease_sample_started = tokio::time::Instant::now();
             let now = persistence::database_now_millis(connection).await?;
             let lease_expires_at = now
-                .checked_plus_millis(claim.row.lease_duration_millis)
+                .checked_plus_millis(claim.timing.lease_millis())
                 .ok_or_else(|| DurableError::InvalidState("activity lease overflow".to_string()))?;
             let status = leased_activity!(claim)
                 .for_update()
@@ -1178,7 +1188,7 @@ async fn heartbeat_once(
                 )
             });
             let deadline =
-                lease_deadline_from_sample(lease_sample_started, claim.row.lease_duration_millis)?;
+                lease_deadline_from_sample(lease_sample_started, claim.timing.lease_millis())?;
             match status {
                 ActivityStatus::Running => Ok(trace.commit(Renewed::Held(deadline))),
                 ActivityStatus::Cancelling => Ok(trace.commit(Renewed::Revoked(deadline))),

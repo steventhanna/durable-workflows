@@ -181,3 +181,47 @@ pub trait ActivityHandler: DurableActivity {
         context: ActivityContext<'_, Self::Context>,
     ) -> impl Future<Output = Result<Self::Output, ActivityError>> + Send;
 }
+
+/// Activity timeout and lease, in the engine's whole millisecond range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivityTiming {
+    timeout_millis: i64,
+    lease_millis: i64,
+}
+
+impl ActivityTiming {
+    /// Returns `None` unless the millisecond timeout is positive and the lease is longer.
+    pub const fn new(timeout: Duration, lease: Duration) -> Option<Self> {
+        let timeout = timeout.as_millis();
+        let lease = lease.as_millis();
+        if timeout == 0 || lease <= timeout || lease > i64::MAX as u128 {
+            return None;
+        }
+        Some(Self {
+            timeout_millis: timeout as i64,
+            lease_millis: lease as i64,
+        })
+    }
+
+    pub(crate) const fn from_stored(timeout_millis: i64, lease_millis: i64) -> Option<Self> {
+        if timeout_millis <= 0 || lease_millis <= timeout_millis {
+            return None;
+        }
+        Some(Self {
+            timeout_millis,
+            lease_millis,
+        })
+    }
+
+    pub const fn timeout(self) -> Duration {
+        Duration::from_millis(self.timeout_millis as u64)
+    }
+
+    pub const fn lease(self) -> Duration {
+        Duration::from_millis(self.lease_millis as u64)
+    }
+
+    pub(crate) const fn lease_millis(self) -> i64 {
+        self.lease_millis
+    }
+}

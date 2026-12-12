@@ -20,6 +20,9 @@ production on MySQL since August 2026.
 - Activities with per-activity attempts, timeouts, leases with fencing
   tokens, and fixed or exponential backoff with jitter; retryable and
   permanent errors are distinct.
+- Activity definitions can opt in to selecting effective timeout and lease for
+  a claimed attempt from the decoded payload and valid stored timing. The
+  saved command and retry budget remain intact.
 - Topics with a per-topic concurrency cap shared by every process.
 - Child workflows, timers and approvals with expiry.
 - Time-zone aware cron schedules with misfire (skip / catch up) and overlap
