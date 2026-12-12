@@ -53,8 +53,8 @@ pub const BACKEND: BackendKind = BackendKind::Mysql;
 pub const BACKEND: BackendKind = BackendKind::Postgres;
 
 pub use definition::{
-    ActivityContext, ActivityHandler, ActivityTopic, DefinitionKey, DurableActivity,
-    DurableWorkflow, WorkflowContext, WorkflowHandler,
+    ActivityContext, ActivityHandler, ActivityTiming, ActivityTopic, DefinitionKey,
+    DurableActivity, DurableWorkflow, WorkflowContext, WorkflowHandler,
 };
 pub use durable_workflows_macros::{
     durable_flow, DurableActivity, DurableSchedule, DurableWorkflow,

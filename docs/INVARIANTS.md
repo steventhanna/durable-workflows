@@ -435,11 +435,16 @@ transaction:
       `leaseDuration <= timeout`: fenced `UPDATE WHERE status=pending AND
       attemptCount=k` → `dead_lettered`, `lastErrorCategory=invalid_row`,
       `completedAt=now`; history `activity_quarantined`; block the workflow
-      (history `activity_dead_lettered`). Otherwise fenced
+      (history `activity_dead_lettered`). For a valid row, an exact activity
+      registration may opt in to selecting effective timing from the decoded
+      payload and stored timing. Invalid payloads retain the normal dispatch
+      error path. The effective timeout is positive and the lease is longer.
+      The selection belongs to the attempt and leaves stored policy, attempts,
+      payload and operation key intact. Otherwise fenced
       `UPDATE WHERE status=pending AND attemptCount=k` → `running`,
-      `attemptCount=k+1`, `leaseToken=uuid4`, `leaseExpiresAt=now+leaseDuration`;
+      `attemptCount=k+1`, `leaseToken=uuid4`, `leaseExpiresAt=now+effectiveLeaseDuration`;
       INSERT attempt `k+1`.
-4. Local lease deadline = sampled instant + `leaseDuration − 1 ms`
+4. Local lease deadline = sampled instant + `effectiveLeaseDuration − 1 ms`
    (`lease_deadline_from_sample`).
 
 `claim_one` is the single-topic variant: it locks one topic row

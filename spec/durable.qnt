@@ -98,7 +98,9 @@
  *
  * Abstractions (INVARIANTS §7.2): payloads, state JSON, history events,
  * errors, backoff and the reconcile retry delay (nondeterministic 0/1 tick; a jittered
- * RetryPolicy delay can be 0), timeout/lease durations (only whether the bounds are valid),
+ * RetryPolicy delay can be 0), timeout/lease durations (only whether the saved bounds are
+ * valid, since an opt-in claimed timing also has valid bounds and changes only the
+ * attempt's explicit lease deadline and runtime timeout),
  * registry filters (every runtime has every definition, F3), continuation
  * streaks, operator restart/retry, timers, approvals, schedules. Candidate order in
  * claims is a parameter, a superset of the code's (availableAt, id) order.
