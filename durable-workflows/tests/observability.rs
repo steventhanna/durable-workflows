@@ -293,21 +293,35 @@ async fn health_scan_caps_after_resolving_replacements_and_includes_unregistered
         .workflow_id;
     let now = support::db_now(&pool).await;
     let mut connection = pool.get().await.expect("connection");
+    let mut older_failure = activity_row(workflow, 2, "dead_lettered", now);
+    older_failure.topic = "z-late-topic".to_string();
+    let mut newer_failure = activity_row(workflow, 3, "dead_lettered", now);
+    newer_failure.topic = "a-early-topic".to_string();
     let mut expired = activity_row(workflow, 4, "running", now - 60_000);
     expired.topic = "unregistered_health_topic".to_string();
     let mut fresh = activity_row(workflow, 5, "running", now - 59_999);
     fresh.topic = expired.topic.clone();
+    let mut later_expired = activity_row(workflow, 6, "running", now - 60_000);
+    later_expired.topic = newer_failure.topic.clone();
+    let mut history = vec![
+        activity_row(workflow, 1, "dead_lettered", now),
+        older_failure,
+        newer_failure,
+        expired,
+        fresh,
+        later_expired,
+    ];
+    // The older alerts sort into a later MySQL topic batch.
+    for sequence in 7..=70 {
+        let mut success = activity_row(workflow, sequence, "succeeded", now);
+        success.topic = format!("history-topic-{sequence}");
+        history.push(success);
+    }
     diesel::insert_into(durable_activity::table)
-        .values([
-            activity_row(workflow, 1, "dead_lettered", now),
-            activity_row(workflow, 2, "dead_lettered", now),
-            activity_row(workflow, 3, "dead_lettered", now),
-            expired,
-            fresh,
-        ])
+        .values(&history)
         .execute(&mut connection)
         .await
-        .expect("activity candidates");
+        .expect("activity candidates and history");
     let ids = durable_activity::table
         .filter(durable_activity::workflow_id.eq(workflow))
         .order(durable_activity::command_sequence.asc())
@@ -361,7 +375,7 @@ async fn health_scan_caps_after_resolving_replacements_and_includes_unregistered
         .execute(&mut connection)
         .await
         .expect("second recovery");
-    diesel::update(durable_activity::table.find(ids[3]))
+    diesel::update(durable_activity::table.filter(durable_activity::id.eq_any([ids[3], ids[5]])))
         .set(durable_activity::lease_expires_at.eq(Some(DbMillis::from_database_millis(now))))
         .execute(&mut connection)
         .await
