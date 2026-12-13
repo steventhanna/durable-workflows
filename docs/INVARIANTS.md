@@ -414,8 +414,14 @@ transaction:
 1. Lock **all** registered topic rows `FOR UPDATE SKIP LOCKED`, ordered by
    topic. If any is missing, return no claims (`ActivityWorker::claim_batch`).
 2. Sample the local monotonic instant, then `now` ← DB (`ActivityWorker::claim_batch`).
-3. For each topic:
-   a. `reconcile_expired`: consistent read of lease holders
+   With every topic locked, one consistent read probes each topic for lease
+   holders and pending work using the claim index. Only a claim can create
+   a slot holder, and every slot holder holds a lease. A negative lease
+   probe therefore proves zero in flight until this sweep claims on the topic
+   (S17). A positive probe always takes the reconciliation and recount path,
+   even with no local or batch capacity.
+3. For each topic in lock order:
+   a. If the probe found a lease holder, `reconcile_expired` reads lease holders
       (`status IN LEASE_HOLDERS` = `running`, `cancelling`) with
       `leaseExpiresAt <= now OR NULL`; for each: lock workflow `FOR UPDATE
       SKIP LOCKED`, relock the activity `FOR UPDATE` (blocking) and recheck.
@@ -438,11 +444,14 @@ transaction:
       No attempt is added to the budget and nothing is dead-lettered.
    b. `in_flight` = count of slot holders (`status IN SLOT_HOLDERS` =
       `running`, `cancelling`) with `leaseExpiresAt > now` or unsettled in
-      3a (consistent read; `TopicReconciled::in_flight`, the only way to
-      read the count). An unsettled row keeps its slot because a heartbeat
-      may still revive it after the count (S17, G7).
+      3a (consistent read through `TopicReconciled::in_flight` after
+      reconciliation, zero on a negative lease probe). An unsettled row
+      keeps its slot because a heartbeat may still revive it after the count (S17, G7).
    c. `wanted = min(cap − in_flight, local capacity, remaining batch)`.
-   d. Candidates: consistent read joining workflow on
+   d. Skip the candidate scan only when both probes were negative or
+      `wanted` is zero. Reconciliation can itself make work ready. Pending
+      work arriving after a negative probe can be picked up next sweep.
+      Candidates: consistent read joining workflow on
       `workflow.status=waiting_activity AND workflow.waitReferenceId=activity.id`,
       `activity.status=pending`, `availableAt <= now`, local `(kind, version)`,
       ≤32, ordered `(availableAt, continuation tie-break, id)`.

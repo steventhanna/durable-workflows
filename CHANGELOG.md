@@ -14,6 +14,10 @@ production on MySQL since August 2026.
 
 ### Fixed
 
+- Batch activity claims check idle topics in one read after acquiring the
+  topic locks. Topics with lease holders still reconcile expired attempts
+  and count occupied slots before claiming work.
+
 - Skip queue lookups for schedules that cannot queue. QueueOne looks up the
   oldest queued run through a new index, including on idle ticks for recovery.
   Applications that copy the migrations and use QueueOne should apply the
