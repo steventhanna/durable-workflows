@@ -434,11 +434,15 @@ where
             ))
             .load::<(WorkflowId, String, i32)>(&mut connection)
             .await?;
-        // MySQL can discover the distinct leading keys with a loose index scan.
-        // Use the saved topics, including those absent from the runtime registry,
-        // to let both reads seek into the claim index by topic and status.
+        // A loose scan of the claim index finds stored topics with a candidate
+        // status, including topics absent from the runtime registry.
         #[cfg(feature = "mysql")]
         let activity_topics = durable_activity::table
+            .filter(
+                durable_activity::status
+                    .eq(ActivityStatus::DeadLettered)
+                    .or(durable_activity::status.eq_any(ActivityStatus::LEASE_HOLDERS)),
+            )
             .select(durable_activity::topic)
             .distinct()
             .load::<String>(&mut connection)

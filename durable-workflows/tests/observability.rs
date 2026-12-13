@@ -311,11 +311,12 @@ async fn health_scan_caps_after_resolving_replacements_and_includes_unregistered
         fresh,
         later_expired,
     ];
-    // The older alerts sort into a later MySQL topic batch.
+    // Live leases fill the first MySQL topic batch without supplying stale
+    // alerts themselves. The older alerts sort into the next batch.
     for sequence in 7..=70 {
-        let mut success = activity_row(workflow, sequence, "succeeded", now);
-        success.topic = format!("history-topic-{sequence}");
-        history.push(success);
+        let mut live = activity_row(workflow, sequence, "running", now);
+        live.topic = format!("live-topic-{sequence}");
+        history.push(live);
     }
     diesel::insert_into(durable_activity::table)
         .values(&history)
