@@ -262,6 +262,123 @@ async fn queue_one_promotes_once_after_the_active_workflow_finishes() {
     assert!(promoted[1].workflow_id.is_some());
 }
 
+#[cfg(not(feature = "trace-model"))]
+#[tokio::test]
+async fn schedule_polling_small_history() {
+    poll_with_terminal_history(100).await;
+}
+
+#[cfg(not(feature = "trace-model"))]
+#[tokio::test]
+async fn schedule_polling_large_history() {
+    poll_with_terminal_history(50_000).await;
+}
+
+#[cfg(not(feature = "trace-model"))]
+async fn poll_with_terminal_history(history_size: i64) {
+    use durable_workflows::persistence::{NewScheduleRunRow, ScheduleRunStatus};
+
+    let Some(pool) = support::fresh_pool().await else {
+        return;
+    };
+    let registry = registry();
+    let left = ScheduleMaterializer::new(pool.clone(), Arc::new(()), registry.clone());
+    let right = ScheduleMaterializer::new(pool.clone(), Arc::new(()), registry.clone());
+    let initial = DbMillis::from_database_millis(at_minute(0));
+    let due = DbMillis::from_database_millis(at_minute(3));
+
+    for (key, expected) in [
+        (
+            SkipActiveSchedule::KEY,
+            [
+                ScheduleRunStatus::Started,
+                ScheduleRunStatus::Skipped,
+                ScheduleRunStatus::Skipped,
+            ],
+        ),
+        (
+            QueueOneSchedule::KEY,
+            [
+                ScheduleRunStatus::Started,
+                ScheduleRunStatus::Queued,
+                ScheduleRunStatus::Skipped,
+            ],
+        ),
+    ] {
+        registry
+            .reconcile_state(key, &pool, initial)
+            .await
+            .expect("state");
+        let mut connection = pool.get().await.expect("connection");
+        for chunk_start in (0..history_size).step_by(500) {
+            let history = (chunk_start..(chunk_start + 500).min(history_size))
+                .map(|offset| {
+                    let millis = at_minute(offset - history_size);
+                    let local = chrono::DateTime::from_timestamp_millis(millis)
+                        .expect("historical occurrence")
+                        .format("%Y-%m-%dT%H:%M:%S");
+                    let time = DbMillis::from_database_millis(millis);
+                    NewScheduleRunRow {
+                        schedule_key: key.to_string(),
+                        local_occurrence: local.to_string(),
+                        scheduled_for: time,
+                        materialized_at: time,
+                        status: ScheduleRunStatus::Skipped,
+                        reason: None,
+                        actor_id: None,
+                        workflow_id: None,
+                        created_at: time,
+                    }
+                })
+                .collect::<Vec<_>>();
+            diesel::insert_into(durable_schedule_run::table)
+                .values(&history)
+                .execute(&mut connection)
+                .await
+                .expect("seed terminal history");
+        }
+        drop(connection);
+
+        let idle = left
+            .materialize_schedule(key, initial)
+            .await
+            .expect("idle poll");
+        assert_eq!((idle.inspected, idle.started, idle.queued), (0, 0, 0));
+
+        let (left_report, right_report) = tokio::join!(
+            left.materialize_schedule(key, due),
+            right.materialize_schedule(key, due),
+        );
+        let mut inspected = [0; 2];
+        for (slot, result) in inspected.iter_mut().zip([left_report, right_report]) {
+            let report = match result {
+                Ok(report) => report,
+                // MySQL reconciliation can deadlock on a shared-to-exclusive
+                // state-lock upgrade. A fresh poll is how the runtime recovers.
+                Err(error) if error.is_transient() => right
+                    .materialize_schedule(key, due)
+                    .await
+                    .expect("retry due poll after transient error"),
+                Err(error) => panic!("due poll failed: {error}"),
+            };
+            *slot = report.inspected;
+        }
+        inspected.sort_unstable();
+        assert_eq!(inspected, [0, 3]);
+
+        let mut connection = pool.get().await.expect("connection");
+        let materialized = durable_schedule_run::table
+            .filter(durable_schedule_run::schedule_key.eq(key))
+            .filter(durable_schedule_run::scheduled_for.gt(initial))
+            .order(durable_schedule_run::scheduled_for.asc())
+            .select(durable_schedule_run::status)
+            .load::<ScheduleRunStatus>(&mut connection)
+            .await
+            .expect("due runs");
+        assert_eq!(materialized, expected);
+    }
+}
+
 async fn complete_workflow(
     pool: &durable_workflows::DurablePool,
     workflow_id: durable_workflows::WorkflowId,

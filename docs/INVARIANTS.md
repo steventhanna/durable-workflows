@@ -570,12 +570,14 @@ as an instant and strictly after the last materialized local occurrence
 end the tick.
 
 **T-S2 materialize** (`ScheduleMaterializer::materialize_schedule`), one transaction: lock state `FOR UPDATE`;
-require the pinned version and fingerprint; return if paused; `active` = count
-of non-terminal workflows joined through `scheduleRunId` for this key, and
-`queued` = exists queued run (consistent reads taken after the lock); if
-QueueOne and `active=0` and queued, promote the oldest queued run (starts a
-workflow). Parse and verify the cursor; plan ≤10,000 due occurrences
-(`plan_due_chunk`) and classify them (`classify`); per occurrence
+require the pinned version and fingerprint; return if paused. Parse and verify the
+cursor; plan ≤10,000 due occurrences (`plan_due_chunk`) and classify them
+(`classify`). Only QueueOne checks for existing queued work, using the queue
+index to find the oldest queued run. If one exists, check for active workflows
+and promote it when none are active, including on an idle tick. On due ticks
+SkipIfActive and QueueOne check for non-terminal workflows joined through
+`scheduleRunId` for this key, with consistent reads taken after the state lock.
+Then, per occurrence,
 insert a run row and, for `Start`, call user `start_occurrence` on the same
 connection and mark the run `started`; advance the cursor with a fence on the
 old cursor, version, and fingerprint (`ScheduleMaterializer::materialize_schedule`).

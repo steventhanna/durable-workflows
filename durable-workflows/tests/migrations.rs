@@ -1,7 +1,7 @@
 mod support;
 
 #[tokio::test]
-async fn apply_runs_the_baseline_once_on_an_empty_database() {
+async fn apply_runs_each_migration_once_on_an_empty_database() {
     let Some(server_url) = support::durable_database_url() else {
         return;
     };
@@ -20,6 +20,6 @@ async fn apply_runs_the_baseline_once_on_an_empty_database() {
         .expect("second apply");
 
     support::drop_database(&mut server, &name).await;
-    assert_eq!(first, vec!["20260924000000".to_string()]);
+    assert_eq!(first, ["20260924000000", "20261213000000"]);
     assert!(second.is_empty(), "second apply ran {second:?}");
 }

@@ -9,10 +9,24 @@ use durable_workflows::{BackendKind, DurableConnection, BACKEND};
 const DATABASE_URL_VAR: &str = "DURABLE_WORKFLOWS_TEST_DATABASE_URL";
 const SKIP_VAR: &str = "DURABLE_WORKFLOWS_SKIP_DB_TESTS";
 
-const MIGRATIONS: &[(&str, &str)] = &[(
-    "durable baseline",
-    durable_workflows::migrations::BASELINE_UP_SQL,
-)];
+const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "durable baseline",
+        durable_workflows::migrations::BASELINE_UP_SQL,
+    ),
+    #[cfg(feature = "mysql")]
+    (
+        "schedule queue index",
+        include_str!("../../migrations/mysql/2026-12-13-000000_durable_schedule_run_queue/up.sql"),
+    ),
+    #[cfg(feature = "postgres")]
+    (
+        "schedule queue index",
+        include_str!(
+            "../../migrations/postgres/2026-12-13-000000_durable_schedule_run_queue/up.sql"
+        ),
+    ),
+];
 
 static DATABASE_COUNTER: AtomicU32 = AtomicU32::new(0);
 static STALE_SWEEP_DONE: AtomicBool = AtomicBool::new(false);
