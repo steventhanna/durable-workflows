@@ -262,6 +262,10 @@ alert cap in activity-ID order after excluding dead-lettered rows whose
 replacement chain contains a success. A stale activity is a lease holder whose
 lease has expired by the scan cutoff or whose lease expiry is missing.
 The inventory includes saved topics even when no definition is registered.
+On MySQL, topic discovery and both activity reads share one short read-only
+snapshot. A failure committed after discovery enters the next scan. The loose
+index scan avoids traversing successful rows within a topic, but still probes
+the distinct topics retained in the index.
 
 One runtime spawns these tasks (`supervise`): activity-execution collector,
 coordinator (one sequential loop), health (read-only), timer, approval-expiry,

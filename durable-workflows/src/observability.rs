@@ -10,12 +10,14 @@ use diesel::{
     dsl::case_when, BoolExpressionMethods, ExpressionMethods, NullableExpressionMethods, QueryDsl,
 };
 use diesel_async::RunQueryDsl;
+#[cfg(feature = "mysql")]
+use diesel_async::{AnsiTransactionManager, SimpleAsyncConnection, TransactionManager};
 
 use crate::{
     persistence::{ActivityStatus, WorkflowStatus},
     schema::{durable_activity, durable_workflow},
-    ActivityId, ActivityRegistry, DurableError, DurablePool, ReadinessReport,
-    ScheduleDefinitionMetadata, TopicRegistry, WorkflowId, WorkflowRegistry,
+    ActivityId, ActivityRegistry, DbMillis, DurableConnection, DurableError, DurablePool,
+    ReadinessReport, ScheduleDefinitionMetadata, TopicRegistry, WorkflowId, WorkflowRegistry,
 };
 
 const MAX_HEALTH_ALERTS_PER_KIND: u32 = 100;
@@ -434,113 +436,12 @@ where
             ))
             .load::<(WorkflowId, String, i32)>(&mut connection)
             .await?;
-        // A loose scan of the claim index finds stored topics with a candidate
-        // status, including topics absent from the runtime registry.
-        #[cfg(feature = "mysql")]
-        let activity_topics = durable_activity::table
-            .filter(
-                durable_activity::status
-                    .eq(ActivityStatus::DeadLettered)
-                    .or(durable_activity::status.eq_any(ActivityStatus::LEASE_HOLDERS)),
-            )
-            .select(durable_activity::topic)
-            .distinct()
-            .load::<String>(&mut connection)
-            .await?;
+        let ActivityHealthRows {
+            dead_letters,
+            stale_activities,
+        } = scan_activity_health(&mut connection, stale_before, limit).await?;
+        drop(connection);
 
-        // Limit the range list in each statement while retaining the lowest
-        // activity IDs across all topic batches.
-        #[cfg(feature = "mysql")]
-        let topic_batches = activity_topics.chunks(64).map(Some);
-        #[cfg(feature = "postgres")]
-        let topic_batches = std::iter::once(None::<&[String]>);
-
-        let mut dead_letters = Vec::new();
-        let mut stale_activities = Vec::new();
-        for topics in topic_batches {
-            let (successor, root) = diesel::alias!(
-                durable_activity as successful_successor,
-                durable_activity as successful_root,
-            );
-            let effective_root = case_when(
-                durable_activity::root_activity_id.is_null(),
-                durable_activity::id.nullable(),
-            )
-            .otherwise(durable_activity::root_activity_id);
-            // Use scalar lookups so MySQL probes each candidate root instead of
-            // materializing a set from the entire succeeded population.
-            let successful_successor = successor
-                .filter(
-                    successor
-                        .field(durable_activity::root_activity_id)
-                        .eq(effective_root),
-                )
-                .filter(
-                    successor
-                        .field(durable_activity::status)
-                        .eq(ActivityStatus::Succeeded),
-                )
-                .select(successor.field(durable_activity::id))
-                .single_value();
-            let successful_root = root
-                .filter(
-                    root.field(durable_activity::id)
-                        .nullable()
-                        .eq(effective_root),
-                )
-                .filter(root.field(durable_activity::root_activity_id).is_null())
-                .filter(
-                    root.field(durable_activity::status)
-                        .eq(ActivityStatus::Succeeded),
-                )
-                .select(root.field(durable_activity::id))
-                .single_value();
-            let mut dead_query = durable_activity::table
-                .filter(durable_activity::status.eq(ActivityStatus::DeadLettered))
-                .filter(successful_successor.is_null())
-                .filter(successful_root.is_null())
-                .into_boxed();
-            let mut stale_query = durable_activity::table
-                .filter(durable_activity::status.eq_any(ActivityStatus::LEASE_HOLDERS))
-                .filter(
-                    durable_activity::lease_expires_at
-                        .le(stale_before)
-                        .or(durable_activity::lease_expires_at.is_null()),
-                )
-                .into_boxed();
-            if let Some(topics) = topics {
-                dead_query = dead_query.filter(durable_activity::topic.eq_any(topics));
-                stale_query = stale_query.filter(durable_activity::topic.eq_any(topics));
-            }
-
-            let fields = (
-                durable_activity::id,
-                durable_activity::workflow_id,
-                durable_activity::kind,
-                durable_activity::version,
-                durable_activity::topic,
-            );
-            dead_letters.extend(
-                dead_query
-                    .order(durable_activity::id.asc())
-                    .limit(limit)
-                    .select(fields)
-                    .load::<(ActivityId, WorkflowId, String, i32, String)>(&mut connection)
-                    .await?,
-            );
-            stale_activities.extend(
-                stale_query
-                    .order(durable_activity::id.asc())
-                    .limit(limit)
-                    .select(fields)
-                    .load::<(ActivityId, WorkflowId, String, i32, String)>(&mut connection)
-                    .await?,
-            );
-            dead_letters.sort_unstable_by_key(|(id, ..)| *id);
-            dead_letters.truncate(limit as usize);
-            stale_activities.sort_unstable_by_key(|(id, ..)| *id);
-            stale_activities.truncate(limit as usize);
-        }
         for (id, workflow_id, kind, version, topic) in dead_letters {
             alerts.push(HealthAlert::ActivityDeadLettered {
                 activity_id: id,
@@ -573,6 +474,160 @@ where
             alerts,
         })
     }
+}
+
+type ActivityHealthRow = (ActivityId, WorkflowId, String, i32, String);
+
+struct ActivityHealthRows {
+    dead_letters: Vec<ActivityHealthRow>,
+    stale_activities: Vec<ActivityHealthRow>,
+}
+
+#[cfg(feature = "mysql")]
+async fn scan_activity_health(
+    connection: &mut DurableConnection,
+    stale_before: DbMillis,
+    limit: i64,
+) -> Result<ActivityHealthRows, DurableError> {
+    // The topic inventory and every batch must see the same rows. Set isolation
+    // for this transaction only, and start it through Diesel so a cancelled
+    // scan with an open transaction cannot return that connection to the pool.
+    connection
+        .batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .await?;
+    AnsiTransactionManager::begin_transaction_sql(connection, "START TRANSACTION READ ONLY")
+        .await?;
+    match activity_health_rows(connection, stale_before, limit).await {
+        Ok(rows) => {
+            AnsiTransactionManager::commit_transaction(connection).await?;
+            Ok(rows)
+        }
+        Err(error) => {
+            AnsiTransactionManager::rollback_transaction(connection).await?;
+            Err(error)
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+use activity_health_rows as scan_activity_health;
+
+async fn activity_health_rows(
+    connection: &mut DurableConnection,
+    stale_before: DbMillis,
+    limit: i64,
+) -> Result<ActivityHealthRows, DurableError> {
+    // A loose scan of the claim index finds stored topics with a candidate
+    // status, including topics absent from the runtime registry.
+    #[cfg(feature = "mysql")]
+    let activity_topics = durable_activity::table
+        .filter(
+            durable_activity::status
+                .eq(ActivityStatus::DeadLettered)
+                .or(durable_activity::status.eq_any(ActivityStatus::LEASE_HOLDERS)),
+        )
+        .select(durable_activity::topic)
+        .distinct()
+        .load::<String>(connection)
+        .await?;
+
+    // Limit the range list in each statement while retaining the lowest
+    // activity IDs across all topic batches.
+    #[cfg(feature = "mysql")]
+    let topic_batches = activity_topics.chunks(64).map(Some);
+    #[cfg(feature = "postgres")]
+    let topic_batches = std::iter::once(None::<&[String]>);
+
+    let mut dead_letters = Vec::new();
+    let mut stale_activities = Vec::new();
+    for topics in topic_batches {
+        let (successor, root) = diesel::alias!(
+            durable_activity as successful_successor,
+            durable_activity as successful_root,
+        );
+        let effective_root = case_when(
+            durable_activity::root_activity_id.is_null(),
+            durable_activity::id.nullable(),
+        )
+        .otherwise(durable_activity::root_activity_id);
+        // Use scalar lookups so MySQL probes each candidate root instead of
+        // materializing a set from the entire succeeded population.
+        let successful_successor = successor
+            .filter(
+                successor
+                    .field(durable_activity::root_activity_id)
+                    .eq(effective_root),
+            )
+            .filter(
+                successor
+                    .field(durable_activity::status)
+                    .eq(ActivityStatus::Succeeded),
+            )
+            .select(successor.field(durable_activity::id))
+            .single_value();
+        let successful_root = root
+            .filter(
+                root.field(durable_activity::id)
+                    .nullable()
+                    .eq(effective_root),
+            )
+            .filter(root.field(durable_activity::root_activity_id).is_null())
+            .filter(
+                root.field(durable_activity::status)
+                    .eq(ActivityStatus::Succeeded),
+            )
+            .select(root.field(durable_activity::id))
+            .single_value();
+        let mut dead_query = durable_activity::table
+            .filter(durable_activity::status.eq(ActivityStatus::DeadLettered))
+            .filter(successful_successor.is_null())
+            .filter(successful_root.is_null())
+            .into_boxed();
+        let mut stale_query = durable_activity::table
+            .filter(durable_activity::status.eq_any(ActivityStatus::LEASE_HOLDERS))
+            .filter(
+                durable_activity::lease_expires_at
+                    .le(stale_before)
+                    .or(durable_activity::lease_expires_at.is_null()),
+            )
+            .into_boxed();
+        if let Some(topics) = topics {
+            dead_query = dead_query.filter(durable_activity::topic.eq_any(topics));
+            stale_query = stale_query.filter(durable_activity::topic.eq_any(topics));
+        }
+
+        let fields = (
+            durable_activity::id,
+            durable_activity::workflow_id,
+            durable_activity::kind,
+            durable_activity::version,
+            durable_activity::topic,
+        );
+        dead_letters.extend(
+            dead_query
+                .order(durable_activity::id.asc())
+                .limit(limit)
+                .select(fields)
+                .load::<ActivityHealthRow>(connection)
+                .await?,
+        );
+        stale_activities.extend(
+            stale_query
+                .order(durable_activity::id.asc())
+                .limit(limit)
+                .select(fields)
+                .load::<ActivityHealthRow>(connection)
+                .await?,
+        );
+        dead_letters.sort_unstable_by_key(|(id, ..)| *id);
+        dead_letters.truncate(limit as usize);
+        stale_activities.sort_unstable_by_key(|(id, ..)| *id);
+        stale_activities.truncate(limit as usize);
+    }
+    Ok(ActivityHealthRows {
+        dead_letters,
+        stale_activities,
+    })
 }
 
 fn readiness_alerts(readiness: &ReadinessReport, limit: usize) -> Vec<HealthAlert> {
