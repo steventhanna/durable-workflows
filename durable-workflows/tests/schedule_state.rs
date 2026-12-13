@@ -364,6 +364,78 @@ async fn upgrade_in_the_second_pass_does_not_retarget_the_materialized_occurrenc
     support::drop_durable_tables(&mut connection).await;
 }
 
+#[tokio::test]
+async fn concurrent_upgrade_and_materialization_preserve_the_cursor_floor() {
+    let Some(pool) = support::fresh_pool().await else {
+        return;
+    };
+    let v1 = Arc::new(registry::<FoldV1>());
+    let v2 = Arc::new(registry::<FoldV2>());
+    let deployed = DbMillis::from_database_millis(utc(10, 31, 12, 0));
+    let (first, second) = tokio::join!(
+        v1.reconcile_state(FoldV1::KEY, &pool, deployed),
+        v1.reconcile_state(FoldV1::KEY, &pool, deployed),
+    );
+    let initialized = [
+        first.expect("first initializer"),
+        second.expect("second initializer"),
+    ];
+    assert!(initialized.contains(&ScheduleStateReconcileOutcome::Inserted));
+    assert!(initialized.contains(&ScheduleStateReconcileOutcome::Preserved));
+
+    let v1_materializer = ScheduleMaterializer::new(pool.clone(), Arc::new(()), v1.clone());
+    let first_due = DbMillis::from_database_millis(utc(11, 1, 7, 35));
+    assert_eq!(
+        v1_materializer
+            .materialize_schedule(FoldV1::KEY, first_due)
+            .await
+            .expect("first occurrence")
+            .started,
+        1
+    );
+
+    let second_pass = DbMillis::from_database_millis(utc(11, 1, 8, 20));
+    let (first, second) = tokio::join!(
+        v2.reconcile_state(FoldV2::KEY, &pool, second_pass),
+        v2.reconcile_state(FoldV2::KEY, &pool, second_pass),
+    );
+    let upgraded = [
+        first.expect("first upgrader"),
+        second.expect("second upgrader"),
+    ];
+    assert!(upgraded.contains(&ScheduleStateReconcileOutcome::Upgraded));
+    assert!(upgraded.contains(&ScheduleStateReconcileOutcome::Preserved));
+    assert_eq!(
+        v1.reconcile_state(FoldV1::KEY, &pool, second_pass)
+            .await
+            .expect("stale reconciler"),
+        ScheduleStateReconcileOutcome::NewerPersisted
+    );
+    let state = persisted_state(&pool).await;
+    assert_eq!(state.definition_version, 2);
+    assert_eq!(state.next_local_occurrence, "2026-11-02T01:30:00");
+    assert_eq!(state.next_occurrence_at.get(), utc(11, 2, 8, 30));
+
+    let left = ScheduleMaterializer::new(pool.clone(), Arc::new(()), v2.clone());
+    let right = ScheduleMaterializer::new(pool.clone(), Arc::new(()), v2);
+    let due = DbMillis::from_database_millis(utc(11, 2, 8, 31));
+    let (left, right) = tokio::join!(
+        left.materialize_schedule(FoldV2::KEY, due),
+        right.materialize_schedule(FoldV2::KEY, due),
+    );
+    assert_eq!(
+        left.expect("left tick").started + right.expect("right tick").started,
+        1
+    );
+    assert_eq!(
+        run_occurrences(&pool).await,
+        vec!["2026-11-01T01:30:00", "2026-11-02T01:30:00"]
+    );
+    let state = persisted_state(&pool).await;
+    assert_eq!(state.next_local_occurrence, "2026-11-03T01:30:00");
+    assert_eq!(state.next_occurrence_at.get(), utc(11, 3, 8, 30));
+}
+
 /// The upgrade cursor is the first new-calendar occurrence after `now` that
 /// is strictly after the last materialized occurrence (S27), so it may be
 /// before the persisted cursor: daily 08:00 -> 07:00 at 05:00 local still runs

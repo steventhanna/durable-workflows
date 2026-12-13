@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use crate::tx::{self, Tx};
+use crate::tx::{self, Locked, Tx};
 use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use cron::Schedule;
@@ -409,81 +409,111 @@ where
                 )
             })?;
         let next = definition.calendar.next_after(deployed_at)?;
-        let calendar = definition.calendar.clone();
-        let metadata = definition.metadata.clone();
+        let calendar = &definition.calendar;
+        let metadata = &definition.metadata;
+        let mut initial = Some(NewScheduleStateRow {
+            schedule_key: metadata.key.clone(),
+            definition_fingerprint: metadata.fingerprint.clone(),
+            definition_version: metadata.version,
+            next_local_occurrence: ScheduleCursor::initial(next.local()).local().to_string(),
+            next_occurrence_at: crate::DbMillis::from_requested_millis(next.due_at),
+            last_materialized_at: None,
+            paused_at: None,
+            paused_by: None,
+            pause_reason: None,
+            created_at: now,
+            updated_at: now,
+        });
         let mut connection = pool.get().await?;
-        crate::dialect::transaction(
-            &mut connection,
-            async move |Tx {
-                            connection,
-                            scope,
-                            trace,
-                        }| {
-                let trace = trace.declare_unmodeled("schedule_state", false);
-                let inserted = crate::dialect::insert_schedule_state_if_absent(
-                    connection,
-                    NewScheduleStateRow {
-                        schedule_key: metadata.key.clone(),
-                        definition_fingerprint: metadata.fingerprint.clone(),
-                        definition_version: metadata.version,
-                        next_local_occurrence: ScheduleCursor::initial(next.local())
-                            .local()
-                            .to_string(),
-                        next_occurrence_at: crate::DbMillis::from_requested_millis(next.due_at),
-                        last_materialized_at: None,
-                        paused_at: None,
-                        paused_by: None,
-                        pause_reason: None,
-                        created_at: now,
-                        updated_at: now,
-                    },
-                )
-                .await?;
-                let row = tx::lock_first(
-                    connection,
-                    scope,
-                    durable_schedule_state::table
-                        .find(&metadata.key)
-                        .for_update()
-                        .select(ScheduleStateRow::as_select()),
-                )
-                .await?;
-                if inserted {
-                    return Ok(trace.commit(ScheduleStateReconcileOutcome::Inserted));
-                }
-                if row.definition_version > metadata.version {
-                    return Ok(trace.commit(ScheduleStateReconcileOutcome::NewerPersisted));
-                }
-                if row.definition_version == metadata.version {
-                    if row.definition_fingerprint == metadata.fingerprint {
-                        return Ok(trace.commit(ScheduleStateReconcileOutcome::Preserved));
-                    }
-                    return Err(DurableError::Conflict(format!(
-                        "schedule {} v{} metadata changed without a version bump",
-                        metadata.key, metadata.version
-                    )));
-                }
-                // The upgrade drops the unmaterialized span before `now` (intended)
-                // and never targets an occurrence with a run row (S27, G5).
-                let floor = MaterializedFloor::load(connection, row.as_ref()).await?;
-                let (cursor, target) = ScheduleCursor::upgrade(&calendar, deployed_at, floor)?;
-                diesel::update(durable_schedule_state::table.find(&metadata.key))
-                    .set((
-                        durable_schedule_state::definition_fingerprint.eq(&metadata.fingerprint),
-                        durable_schedule_state::definition_version.eq(metadata.version),
-                        durable_schedule_state::next_local_occurrence
-                            .eq(cursor.local().to_string()),
-                        durable_schedule_state::next_occurrence_at
-                            .eq(crate::DbMillis::from_requested_millis(target.due_at)),
-                        durable_schedule_state::updated_at.eq(now),
-                    ))
-                    .execute(connection)
+        loop {
+            // There is at most one insert attempt. A loser can only read the
+            // winner's row in a new transaction.
+            let initial = initial.take();
+            let outcome = crate::dialect::transaction(
+                &mut connection,
+                async move |Tx {
+                                connection,
+                                scope,
+                                trace,
+                            }| {
+                    let trace = trace.declare_unmodeled("schedule_state", false);
+                    let row = tx::lock_optional(
+                        connection,
+                        scope,
+                        durable_schedule_state::table
+                            .find(&metadata.key)
+                            .for_update()
+                            .select(ScheduleStateRow::as_select()),
+                    )
                     .await?;
-                Ok(trace.commit(ScheduleStateReconcileOutcome::Upgraded))
-            },
-        )
-        .await
+                    let outcome = if let Some(row) = row {
+                        Some(
+                            reconcile_locked_state(
+                                connection,
+                                row.as_ref(),
+                                metadata,
+                                calendar,
+                                deployed_at,
+                                now,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        let initial = initial.ok_or(diesel::result::Error::NotFound)?;
+                        // MySQL can hold a shared record lock after an ignored
+                        // duplicate. Commit before trying to take an exclusive
+                        // lock on that row.
+                        crate::dialect::insert_schedule_state_if_absent(connection, initial)
+                            .await?
+                            .then_some(ScheduleStateReconcileOutcome::Inserted)
+                    };
+                    Ok::<_, DurableError>(trace.commit(outcome))
+                },
+            )
+            .await?;
+            if let Some(outcome) = outcome {
+                return Ok(outcome);
+            }
+        }
     }
+}
+
+async fn reconcile_locked_state(
+    connection: &mut DurableConnection,
+    row: Locked<'_, &ScheduleStateRow>,
+    metadata: &ScheduleDefinitionMetadata,
+    calendar: &ScheduleCalendar,
+    deployed_at: DateTime<Utc>,
+    now: crate::DbMillis,
+) -> Result<ScheduleStateReconcileOutcome, DurableError> {
+    if row.definition_version > metadata.version {
+        return Ok(ScheduleStateReconcileOutcome::NewerPersisted);
+    }
+    if row.definition_version == metadata.version {
+        if row.definition_fingerprint == metadata.fingerprint {
+            return Ok(ScheduleStateReconcileOutcome::Preserved);
+        }
+        return Err(DurableError::Conflict(format!(
+            "schedule {} v{} metadata changed without a version bump",
+            metadata.key, metadata.version
+        )));
+    }
+    // The upgrade drops the unmaterialized span before `now` (intended)
+    // and never targets an occurrence with a run row (S27, G5).
+    let floor = MaterializedFloor::load(connection, row).await?;
+    let (cursor, target) = ScheduleCursor::upgrade(calendar, deployed_at, floor)?;
+    diesel::update(durable_schedule_state::table.find(&row.schedule_key))
+        .set((
+            durable_schedule_state::definition_fingerprint.eq(&metadata.fingerprint),
+            durable_schedule_state::definition_version.eq(metadata.version),
+            durable_schedule_state::next_local_occurrence.eq(cursor.local().to_string()),
+            durable_schedule_state::next_occurrence_at
+                .eq(crate::DbMillis::from_requested_millis(target.due_at)),
+            durable_schedule_state::updated_at.eq(now),
+        ))
+        .execute(connection)
+        .await?;
+    Ok(ScheduleStateReconcileOutcome::Upgraded)
 }
 
 fn validate_definition<S: DurableSchedule>() -> Result<(), DurableError> {

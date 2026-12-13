@@ -14,6 +14,9 @@ production on MySQL since August 2026.
 
 ### Fixed
 
+- Acquire the schedule state row exclusively before reconciliation to avoid
+  shared lock upgrades between concurrent MySQL pollers.
+
 - Skip queue lookups for schedules that cannot queue. QueueOne looks up the
   oldest queued run through a new index, including on idle ticks for recovery.
   Applications that copy the migrations and use QueueOne should apply the
