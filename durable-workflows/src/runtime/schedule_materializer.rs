@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use crate::DbMillis;
 use diesel::{
-    dsl::not, ExpressionMethods, JoinOnDsl, NullableExpressionMethods, QueryDsl, SelectableHelper,
+    dsl::not, ExpressionMethods, JoinOnDsl, NullableExpressionMethods, OptionalExtension, QueryDsl,
+    SelectableHelper,
 };
 use diesel_async::RunQueryDsl;
 
@@ -15,7 +16,8 @@ use crate::{
     schema::{durable_schedule_run, durable_schedule_state, durable_workflow},
     tx::{self, Locked, Tx},
     DurableError, DurablePool, LocalTimeDisposition, MisfirePolicy, OverlapPolicy,
-    ScheduleCalendar, ScheduleOccurrence, ScheduleRegistry, ScheduleStateReconcileOutcome,
+    ScheduleCalendar, ScheduleOccurrence, ScheduleRegistry, ScheduleRunId,
+    ScheduleStateReconcileOutcome,
 };
 
 const MAX_DUE_OCCURRENCES_PER_TICK: usize = 10_000;
@@ -143,21 +145,6 @@ where
                     report.paused = true;
                     return Ok(trace.commit(report));
                 }
-                let mut active = active_workflow_count(connection, state.as_ref()).await?;
-                let mut queued = queued_run_exists(connection, &schedule_key).await?;
-                if metadata.overlap == OverlapPolicy::QueueOne && active == 0 && queued {
-                    promote_queued(
-                        connection,
-                        registry.as_ref(),
-                        context.as_ref(),
-                        &schedule_key,
-                    )
-                    .await?;
-                    active = 1;
-                    queued = false;
-                    report.started = report.started.saturating_add(1);
-                }
-
                 let cursor = ScheduleCursor::load(&schedule_key, &state.next_local_occurrence)?;
                 let mut occurrence = calendar.occurrence_at_local(cursor.local().datetime())?;
                 if occurrence.local_occurrence != state.next_local_occurrence
@@ -178,14 +165,44 @@ where
                 report.inspected = u32::try_from(due.len()).map_err(|_| {
                     DurableError::InvalidState("schedule occurrence count exceeds u32".to_string())
                 })?;
+                let mut overlap = match metadata.overlap {
+                    OverlapPolicy::Allow => OverlapState::Allow,
+                    OverlapPolicy::SkipIfActive => OverlapState::SkipIfActive {
+                        active: !due.is_empty()
+                            && active_workflow_count(connection, state.as_ref()).await? > 0,
+                    },
+                    OverlapPolicy::QueueOne => {
+                        let queued_run = oldest_queued_run(connection, state.as_ref()).await?;
+                        let active = (queued_run.is_some() || !due.is_empty())
+                            && active_workflow_count(connection, state.as_ref()).await? > 0;
+                        if let Some(run_id) = queued_run.filter(|_| !active) {
+                            promote_queued(
+                                connection,
+                                state.as_ref(),
+                                registry.as_ref(),
+                                context.as_ref(),
+                                run_id,
+                            )
+                            .await?;
+                            report.started = report.started.saturating_add(1);
+                            OverlapState::QueueOne {
+                                active: true,
+                                queued: false,
+                            }
+                        } else {
+                            OverlapState::QueueOne {
+                                active,
+                                queued: queued_run.is_some(),
+                            }
+                        }
+                    }
+                };
                 for (occurrence, outcome) in due.into_iter().zip(outcomes) {
                     let target = MaterializationTarget {
                         registry: registry.as_ref(),
                         context: context.as_ref(),
                         schedule_key: &schedule_key,
-                        overlap: metadata.overlap,
-                        active: &mut active,
-                        queued: &mut queued,
+                        overlap: &mut overlap,
                         now,
                     };
                     materialize_occurrence(connection, target, occurrence, outcome, &mut report)
@@ -328,13 +345,26 @@ fn classify(
     outcomes
 }
 
+enum OverlapState {
+    Allow,
+    SkipIfActive { active: bool },
+    QueueOne { active: bool, queued: bool },
+}
+
+impl OverlapState {
+    fn record_started(&mut self) {
+        match self {
+            Self::Allow => {}
+            Self::SkipIfActive { active } | Self::QueueOne { active, .. } => *active = true,
+        }
+    }
+}
+
 struct MaterializationTarget<'a, C> {
     registry: &'a ScheduleRegistry<C>,
     context: &'a C,
     schedule_key: &'a str,
-    overlap: OverlapPolicy,
-    active: &'a mut i64,
-    queued: &'a mut bool,
+    overlap: &'a mut OverlapState,
     now: DbMillis,
 }
 
@@ -348,16 +378,24 @@ async fn materialize_occurrence<C>(
 where
     C: Send + Sync + 'static,
 {
-    let outcome = match (outcome, target.overlap) {
-        (OccurrenceOutcome::Start, OverlapPolicy::SkipIfActive) if *target.active > 0 => {
+    let outcome = match (outcome, &mut *target.overlap) {
+        (OccurrenceOutcome::Start, OverlapState::SkipIfActive { active: true }) => {
             OccurrenceOutcome::Skip("overlap_active")
         }
-        (OccurrenceOutcome::Start, OverlapPolicy::QueueOne)
-            if *target.active > 0 && *target.queued =>
-        {
-            OccurrenceOutcome::Skip("overlap_queue_full")
-        }
-        (OccurrenceOutcome::Start, OverlapPolicy::QueueOne) if *target.active > 0 => {
+        (
+            OccurrenceOutcome::Start,
+            OverlapState::QueueOne {
+                active: true,
+                queued: true,
+            },
+        ) => OccurrenceOutcome::Skip("overlap_queue_full"),
+        (
+            OccurrenceOutcome::Start,
+            OverlapState::QueueOne {
+                active: true,
+                queued,
+            },
+        ) => {
             diesel::insert_into(durable_schedule_run::table)
                 .values(NewScheduleRunRow {
                     schedule_key: target.schedule_key.to_string(),
@@ -372,11 +410,17 @@ where
                 })
                 .execute(connection)
                 .await?;
-            *target.queued = true;
+            *queued = true;
             report.queued = report.queued.saturating_add(1);
             return Ok(());
         }
-        (outcome, _) => outcome,
+        (
+            OccurrenceOutcome::Start,
+            OverlapState::Allow
+            | OverlapState::SkipIfActive { active: false }
+            | OverlapState::QueueOne { active: false, .. },
+        ) => OccurrenceOutcome::Start,
+        (OccurrenceOutcome::Skip(_) | OccurrenceOutcome::Coalesce, _) => outcome,
     };
     let (status, reason) = match outcome {
         OccurrenceOutcome::Start => (ScheduleRunStatus::Materializing, None),
@@ -425,7 +469,7 @@ where
             .execute(connection)
             .await?;
             ensure_single_change(changed)?;
-            *target.active = target.active.saturating_add(1);
+            target.overlap.record_started();
             report.started = report.started.saturating_add(1);
         }
         OccurrenceOutcome::Skip(_) => report.skipped = report.skipped.saturating_add(1),
@@ -455,39 +499,49 @@ pub(crate) async fn active_workflow_count(
         .await?)
 }
 
-async fn queued_run_exists(
+/// The schedule-state lock serializes the candidate read with queue creation
+/// and promotion. The status/timeline index finds the oldest queued row
+/// without traversing other statuses.
+async fn oldest_queued_run(
     connection: &mut crate::DurableConnection,
-    schedule_key: &str,
-) -> Result<bool, DurableError> {
+    state: Locked<'_, &ScheduleStateRow>,
+) -> Result<Option<ScheduleRunId>, DurableError> {
     Ok(durable_schedule_run::table
-        .filter(durable_schedule_run::schedule_key.eq(schedule_key))
-        .filter(durable_schedule_run::status.eq(ScheduleRunStatus::Queued))
-        .count()
-        .get_result::<i64>(connection)
-        .await?
-        > 0)
-}
-
-async fn promote_queued<C>(
-    connection: &mut crate::DurableConnection,
-    registry: &ScheduleRegistry<C>,
-    context: &C,
-    schedule_key: &str,
-) -> Result<(), DurableError>
-where
-    C: Send + Sync + 'static,
-{
-    let run = durable_schedule_run::table
-        .filter(durable_schedule_run::schedule_key.eq(schedule_key))
+        .filter(durable_schedule_run::schedule_key.eq(&state.schedule_key))
         .filter(durable_schedule_run::status.eq(ScheduleRunStatus::Queued))
         .order((
             durable_schedule_run::scheduled_for.asc(),
             durable_schedule_run::id.asc(),
         ))
-        .for_update()
-        .select(ScheduleRunRow::as_select())
-        .first::<ScheduleRunRow>(connection)
-        .await?;
+        .select(durable_schedule_run::id)
+        .first(connection)
+        .await
+        .optional()?)
+}
+
+async fn promote_queued<C>(
+    connection: &mut crate::DurableConnection,
+    state: Locked<'_, &ScheduleStateRow>,
+    registry: &ScheduleRegistry<C>,
+    context: &C,
+    run_id: ScheduleRunId,
+) -> Result<(), DurableError>
+where
+    C: Send + Sync + 'static,
+{
+    let schedule_key = state.schedule_key.as_str();
+    // Lock by ID only when promoting, so an empty queue takes no run-row lock.
+    let run = tx::lock_first(
+        connection,
+        state.scope(),
+        durable_schedule_run::table
+            .find(run_id)
+            .filter(durable_schedule_run::schedule_key.eq(schedule_key))
+            .filter(durable_schedule_run::status.eq(ScheduleRunStatus::Queued))
+            .for_update()
+            .select(ScheduleRunRow::as_select()),
+    )
+    .await?;
     let schedule_run_id = run.id;
     let workflow_id = registry
         .start_occurrence(

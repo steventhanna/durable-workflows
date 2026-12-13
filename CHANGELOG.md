@@ -14,6 +14,11 @@ production on MySQL since August 2026.
 
 ### Fixed
 
+- Skip queue lookups for schedules that cannot queue. QueueOne looks up the
+  oldest queued run through a new index, including on idle ticks for recovery.
+  Applications that copy the migrations and use QueueOne should apply the
+  additive queue index before upgrading.
+
 - Keep MySQL activity health reads selective as successful history grows and
   apply the dead-letter alert cap after checking for successful replacements.
 - Emit exhausted activation and activity dead-letter errors when the runtime

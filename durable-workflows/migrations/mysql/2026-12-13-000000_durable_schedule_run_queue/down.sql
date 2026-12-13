@@ -1,0 +1,1 @@
+DROP INDEX idx_durable_schedule_run_queue ON durable_schedule_run;
