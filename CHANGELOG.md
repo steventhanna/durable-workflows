@@ -14,6 +14,8 @@ production on MySQL since August 2026.
 
 ### Fixed
 
+- Keep MySQL activity health reads selective as successful history grows and
+  apply the dead-letter alert cap after checking for successful replacements.
 - Emit exhausted activation and activity dead-letter errors when the runtime
   commits those outcomes. Health reports still include outstanding failures.
   Successful restart and replacement completions log their lineage.

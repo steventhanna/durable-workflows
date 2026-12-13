@@ -277,6 +277,244 @@ async fn health_scan_classifies_bounded_identifier_only_alerts_and_redacts_paylo
 }
 
 #[tokio::test]
+async fn health_scan_caps_after_resolving_replacements_and_includes_unregistered_topics() {
+    let Some(pool) = support::fresh_pool().await else {
+        return;
+    };
+    let workflow = DurableStore::new(pool.clone())
+        .start(
+            &SecretWorkflow {
+                customer_secret: "health-scan-fixture".to_string(),
+            },
+            StartOptions::default(),
+        )
+        .await
+        .expect("workflow")
+        .workflow_id;
+    let now = support::db_now(&pool).await;
+    let mut connection = pool.get().await.expect("connection");
+    let mut older_failure = activity_row(workflow, 2, "dead_lettered", now);
+    older_failure.topic = "z-late-topic".to_string();
+    let mut newer_failure = activity_row(workflow, 3, "dead_lettered", now);
+    newer_failure.topic = "a-early-topic".to_string();
+    let mut expired = activity_row(workflow, 4, "running", now - 60_000);
+    expired.topic = "unregistered_health_topic".to_string();
+    let mut fresh = activity_row(workflow, 5, "running", now - 59_999);
+    fresh.topic = expired.topic.clone();
+    let mut later_expired = activity_row(workflow, 6, "running", now - 60_000);
+    later_expired.topic = newer_failure.topic.clone();
+    let mut history = vec![
+        activity_row(workflow, 1, "dead_lettered", now),
+        older_failure,
+        newer_failure,
+        expired,
+        fresh,
+        later_expired,
+    ];
+    // Live leases fill the first MySQL topic batch without supplying stale
+    // alerts themselves. The older alerts sort into the next batch.
+    for sequence in 7..=70 {
+        let mut live = activity_row(workflow, sequence, "running", now);
+        live.topic = format!("live-topic-{sequence}");
+        history.push(live);
+    }
+    diesel::insert_into(durable_activity::table)
+        .values(&history)
+        .execute(&mut connection)
+        .await
+        .expect("activity candidates and history");
+    let ids = durable_activity::table
+        .filter(durable_activity::workflow_id.eq(workflow))
+        .order(durable_activity::command_sequence.asc())
+        .select(durable_activity::id)
+        .load::<durable_workflows::ActivityId>(&mut connection)
+        .await
+        .expect("candidate IDs");
+    let mut recovered = activity_row(workflow, 1, "succeeded", now);
+    recovered.replacement_number = 1;
+    recovered.root_activity_id = Some(ids[0]);
+    recovered.replaces_activity_id = Some(ids[0]);
+    diesel::insert_into(durable_activity::table)
+        .values(&recovered)
+        .execute(&mut connection)
+        .await
+        .expect("first recovery");
+    drop(connection);
+
+    let scanner = HealthScanner::new(
+        pool.clone(),
+        Arc::new(WorkflowRegistry::<()>::new()),
+        Arc::new(ActivityRegistry::<()>::new()),
+        Arc::new(TopicRegistry::new()),
+        HealthScannerConfig::default()
+            .with_stale_after(Duration::from_secs(60))
+            .with_max_alerts_per_kind(1),
+    )
+    .expect("scanner");
+    let scan = async || {
+        scanner
+            .scan_once(DbMillis::from_database_millis(now))
+            .await
+            .expect("health scan")
+            .alerts
+            .into_iter()
+            .filter_map(|alert| match alert {
+                HealthAlert::ActivityDeadLettered { activity_id, .. }
+                | HealthAlert::StaleActivity { activity_id, .. } => Some(activity_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(scan().await, [ids[1], ids[3]]);
+
+    recovered.command_sequence = 2;
+    recovered.root_activity_id = Some(ids[1]);
+    recovered.replaces_activity_id = Some(ids[1]);
+    let mut connection = pool.get().await.expect("connection");
+    diesel::insert_into(durable_activity::table)
+        .values(&recovered)
+        .execute(&mut connection)
+        .await
+        .expect("second recovery");
+    diesel::update(durable_activity::table.filter(durable_activity::id.eq_any([ids[3], ids[5]])))
+        .set(durable_activity::lease_expires_at.eq(Some(DbMillis::from_database_millis(now))))
+        .execute(&mut connection)
+        .await
+        .expect("lease renewal");
+    drop(connection);
+    assert_eq!(scan().await, [ids[2]]);
+}
+
+#[cfg(feature = "mysql")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_health_scan_keeps_topic_discovery_and_alerts_on_one_snapshot() {
+    use diesel::connection::InstrumentationEvent;
+    use diesel_async::AsyncConnection;
+    use durable_workflows::persistence::ActivityStatus;
+
+    let Some(pool) = support::fresh_pool_with_max_size(2).await else {
+        return;
+    };
+    let workflow = DurableStore::new(pool.clone())
+        .start(
+            &SecretWorkflow {
+                customer_secret: "health-snapshot-fixture".to_string(),
+            },
+            StartOptions::default(),
+        )
+        .await
+        .expect("workflow")
+        .workflow_id;
+    let now = support::db_now(&pool).await;
+    let captured_at = DbMillis::from_database_millis(now);
+    let mut older = activity_row(workflow, 1, "pending", now);
+    older.topic = "older-topic".to_string();
+    let mut newer = activity_row(workflow, 2, "pending", now);
+    newer.topic = "discovered-topic".to_string();
+    let mut lease = activity_row(workflow, 3, "running", now);
+    lease.topic = newer.topic.clone();
+
+    let mut writer = pool.get().await.expect("writer");
+    diesel::insert_into(durable_activity::table)
+        .values([older, newer, lease])
+        .execute(&mut writer)
+        .await
+        .expect("fixture activities");
+    let ids = durable_activity::table
+        .filter(durable_activity::workflow_id.eq(workflow))
+        .order(durable_activity::command_sequence.asc())
+        .select(durable_activity::id)
+        .load::<durable_workflows::ActivityId>(&mut writer)
+        .await
+        .expect("activity IDs");
+
+    let (arrived, arrival) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let mut arrived = Some(arrived);
+    // The writer holds the other pool connection while the scan runs.
+    let mut reader = pool.get().await.expect("reader");
+    reader.set_instrumentation(move |event: InstrumentationEvent<'_>| {
+        if let InstrumentationEvent::FinishQuery {
+            query, error: None, ..
+        } = event
+        {
+            let query = query.to_string().replace('`', "");
+            if query.starts_with("SELECT DISTINCT durable_activity.topic FROM durable_activity")
+                && query.contains(" OR ")
+            {
+                let Some(arrived) = arrived.take() else {
+                    return;
+                };
+                arrived.send(()).expect("test awaits discovery");
+                tokio::task::block_in_place(|| {
+                    released
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("test releases the scan");
+                });
+            }
+        }
+    });
+    drop(reader);
+
+    let scanner = HealthScanner::new(
+        pool.clone(),
+        Arc::new(WorkflowRegistry::<()>::new()),
+        Arc::new(ActivityRegistry::<()>::new()),
+        Arc::new(TopicRegistry::new()),
+        HealthScannerConfig::default().with_max_alerts_per_kind(1),
+    )
+    .expect("scanner");
+    let running_scan = tokio::spawn(async move {
+        let report = scanner.scan_once(captured_at).await.expect("first scan");
+        (scanner, report)
+    });
+    tokio::time::timeout(Duration::from_secs(5), arrival)
+        .await
+        .expect("discovery completes")
+        .expect("discovery reaches the test");
+    for id in [ids[0], ids[1]] {
+        diesel::update(durable_activity::table.find(id))
+            .set((
+                durable_activity::status.eq(ActivityStatus::DeadLettered),
+                durable_activity::completed_at.eq(Some(captured_at)),
+            ))
+            .execute(&mut writer)
+            .await
+            .expect("concurrent terminal fixture update");
+    }
+    release.send(()).expect("scan resumes");
+    let (scanner, report) = running_scan.await.expect("scan joins");
+    let dead_letters = |report: HealthScanReport| {
+        report
+            .alerts
+            .into_iter()
+            .filter_map(|alert| match alert {
+                HealthAlert::ActivityDeadLettered { activity_id, .. } => Some(activity_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(dead_letters(report).is_empty());
+    assert_eq!(
+        dead_letters(scanner.scan_once(captured_at).await.expect("next scan")),
+        [ids[0]]
+    );
+    let mut replacement = activity_row(workflow, 1, "succeeded", now);
+    replacement.replacement_number = 1;
+    replacement.replaces_activity_id = Some(ids[0]);
+    replacement.root_activity_id = Some(ids[0]);
+    diesel::insert_into(durable_activity::table)
+        .values(&replacement)
+        .execute(&mut writer)
+        .await
+        .expect("recover older failure");
+    assert_eq!(
+        dead_letters(scanner.scan_once(captured_at).await.expect("recovery scan")),
+        [ids[1]]
+    );
+}
+
+#[tokio::test]
 async fn terminal_failures_log_at_commit_and_recoveries_identify_the_replacements() {
     let Some(pool) = support::fresh_pool().await else {
         return;
