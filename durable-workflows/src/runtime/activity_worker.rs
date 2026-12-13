@@ -54,6 +54,70 @@ const CLAIM_CANDIDATE_SCAN_LIMIT: i64 = 32;
 /// `last_error_category` of a row the claim quarantined (G10).
 const INVALID_ROW_CATEGORY: &str = "invalid_row";
 
+/// An activity outcome to report only after its fenced transaction commits.
+enum ActivityTerminalLog {
+    DeadLettered {
+        activity_id: ActivityId,
+        workflow_id: WorkflowId,
+        kind: String,
+        version: i32,
+        topic: String,
+    },
+    Recovered {
+        activity_id: ActivityId,
+        workflow_id: WorkflowId,
+        replaced_activity_id: ActivityId,
+    },
+}
+
+impl ActivityTerminalLog {
+    fn dead_lettered(row: &ActivityRow) -> Self {
+        Self::DeadLettered {
+            activity_id: row.id,
+            workflow_id: row.workflow_id,
+            kind: row.kind.clone(),
+            version: row.version,
+            topic: row.topic.clone(),
+        }
+    }
+
+    fn emit(self) {
+        match self {
+            Self::DeadLettered {
+                activity_id,
+                workflow_id,
+                kind,
+                version,
+                topic,
+            } => tracing::error!(
+                alert_kind = "activity_dead_lettered",
+                activity_id = activity_id.get(),
+                workflow_id = workflow_id.get(),
+                definition_kind = %kind,
+                definition_version = version,
+                topic = %topic,
+                "durable workflow health alert"
+            ),
+            Self::Recovered {
+                activity_id,
+                workflow_id,
+                replaced_activity_id,
+            } => tracing::info!(
+                activity_id = activity_id.get(),
+                workflow_id = workflow_id.get(),
+                replaced_activity_id = replaced_activity_id.get(),
+                "durable activity replacement succeeded"
+            ),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ClaimObservations {
+    quarantined: Vec<serde_json::Value>,
+    dead_letters: Vec<ActivityTerminalLog>,
+}
+
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct WorkerConfig {
@@ -227,7 +291,7 @@ where
         let worker_id = self.worker_id.clone();
         let mut connection = self.pool.get().await?;
         self.topics.seed_locks(&mut connection).await?;
-        crate::dialect::transaction(
+        let result: Result<_, DurableError> = crate::dialect::transaction(
             &mut connection,
             async move |Tx {
                             connection,
@@ -246,14 +310,23 @@ where
                     .await?;
                 let max_concurrency = i64::from(max_concurrency);
 
-                let reconciled = reconcile_expired(connection, scope, &topic, now).await?;
+                let mut observations = ClaimObservations::default();
+                let reconciled = reconcile_expired(
+                    connection,
+                    scope,
+                    &topic,
+                    now,
+                    &mut observations.dead_letters,
+                )
+                .await?;
                 let in_flight = reconciled.in_flight(connection, now).await?;
                 let reconciled = reconciled.rows;
                 crate::trace::note("in_flight_seen", || topic_value(&topic, in_flight.into()));
                 crate::trace::note("local_avail", || topic_value(&topic, 1.into()));
                 if in_flight >= max_concurrency {
                     return Ok(
-                        declare_activity_claims(trace, topics, &reconciled, &[], &[]).commit(None),
+                        declare_activity_claims(trace, topics, &reconciled, &[], &[])
+                            .commit((None, observations.dead_letters)),
                     );
                 }
 
@@ -266,7 +339,8 @@ where
                 let mut definitions = local_definitions.into_iter();
                 let Some((kind, version)) = definitions.next() else {
                     return Ok(
-                        declare_activity_claims(trace, topics, &reconciled, &[], &[]).commit(None),
+                        declare_activity_claims(trace, topics, &reconciled, &[], &[])
+                            .commit((None, observations.dead_letters)),
                     );
                 };
                 pending = pending.filter(
@@ -308,7 +382,6 @@ where
                     .limit(CLAIM_CANDIDATE_SCAN_LIMIT)
                     .load::<(ActivityId, WorkflowId)>(connection)
                     .await?;
-                let mut quarantined = Vec::new();
                 for (candidate_id, workflow_id) in candidates {
                     if let Some(claim) = self
                         .claim_locked_candidate(
@@ -319,7 +392,7 @@ where
                             now,
                             lease_sample_started,
                             &worker_id,
-                            &mut quarantined,
+                            &mut observations,
                         )
                         .await?
                     {
@@ -327,19 +400,28 @@ where
                             trace,
                             topics,
                             &reconciled,
-                            &quarantined,
+                            &observations.quarantined,
                             std::slice::from_ref(&claim),
                         );
-                        return Ok(step.commit(Some(claim)));
+                        return Ok(step.commit((Some(claim), observations.dead_letters)));
                     }
                 }
-                Ok(
-                    declare_activity_claims(trace, topics, &reconciled, &quarantined, &[])
-                        .commit(None),
+                Ok(declare_activity_claims(
+                    trace,
+                    topics,
+                    &reconciled,
+                    &observations.quarantined,
+                    &[],
                 )
+                .commit((None, observations.dead_letters)))
             },
         )
-        .await
+        .await;
+        let (claims, dead_letters) = result?;
+        for dead_letter in dead_letters {
+            dead_letter.emit();
+        }
+        Ok(claims)
     }
 
     /// Claims a bounded cross-topic batch under one short global dispatch
@@ -362,7 +444,7 @@ where
         let worker_id = self.worker_id.clone();
         let mut connection = self.pool.get().await?;
         self.topics.seed_locks(&mut connection).await?;
-        crate::dialect::transaction(
+        let result: Result<_, DurableError> = crate::dialect::transaction(
             &mut connection,
             async move |Tx {
                             connection,
@@ -381,7 +463,7 @@ where
                     .load::<(String, i32)>(connection)
                     .await?;
                 if locked_topics.len() != registered_topics.len() {
-                    return Ok(trace.unchanged(Vec::<ActivityClaim>::new()));
+                    return Ok(trace.unchanged((Vec::<ActivityClaim>::new(), Vec::new())));
                 }
                 crate::trace::actor(&worker_id);
 
@@ -389,10 +471,16 @@ where
                 let now = persistence::database_now_millis(connection).await?;
                 let mut claims: Vec<ActivityClaim> = Vec::with_capacity(limit);
                 let mut reconciled = Vec::new();
-                let mut quarantined = Vec::new();
+                let mut observations = ClaimObservations::default();
                 for (topic, persisted_limit) in locked_topics {
-                    let topic_reconciled =
-                        reconcile_expired(connection, scope, &topic, now).await?;
+                    let topic_reconciled = reconcile_expired(
+                        connection,
+                        scope,
+                        &topic,
+                        now,
+                        &mut observations.dead_letters,
+                    )
+                    .await?;
                     let in_flight = topic_reconciled.in_flight(connection, now).await?;
                     reconciled.extend(topic_reconciled.rows);
                     let global_available =
@@ -431,10 +519,10 @@ where
                             trace,
                             &registered_topics,
                             &reconciled,
-                            &quarantined,
+                            &observations.quarantined,
                             &claims,
                         );
-                        return Ok(step.commit(claims));
+                        return Ok(step.commit((claims, observations.dead_letters)));
                     };
                     pending = pending.filter(
                         durable_activity::kind
@@ -492,7 +580,7 @@ where
                                 now,
                                 lease_sample_started,
                                 &worker_id,
-                                &mut quarantined,
+                                &mut observations,
                             )
                             .await?
                         {
@@ -504,13 +592,18 @@ where
                     trace,
                     &registered_topics,
                     &reconciled,
-                    &quarantined,
+                    &observations.quarantined,
                     &claims,
                 );
-                Ok(step.commit(claims))
+                Ok(step.commit((claims, observations.dead_letters)))
             },
         )
-        .await
+        .await;
+        let (claims, dead_letters) = result?;
+        for dead_letter in dead_letters {
+            dead_letter.emit();
+        }
+        Ok(claims)
     }
 
     /// Locks and claims one candidate. A row this runtime cannot run returns
@@ -518,7 +611,7 @@ where
     /// is skipped; a row past its attempt cap, with invalid timeout/lease
     /// bounds or with a stored retry policy that does not decode within the
     /// `RetryPolicy` bounds is quarantined (dead-lettered, its workflow
-    /// blocked) and pushed to `quarantined` for the trace.
+    /// blocked) and recorded for the trace and post-commit logging.
     #[allow(clippy::too_many_arguments)]
     async fn claim_locked_candidate(
         &self,
@@ -529,7 +622,7 @@ where
         now: DbMillis,
         lease_sample_started: tokio::time::Instant,
         worker_id: &str,
-        quarantined: &mut Vec<serde_json::Value>,
+        observations: &mut ClaimObservations,
     ) -> Result<Option<ActivityClaim>, DurableError> {
         let locked_workflow = durable_workflow::table
             .find(workflow_id)
@@ -572,8 +665,11 @@ where
         if row.attempt_count >= row.max_attempts {
             let message = format!("pending activity {} has exhausted its attempt cap", row.id);
             quarantine_candidate(connection, row.as_ref(), "attempt_cap", &message, now).await?;
+            observations
+                .dead_letters
+                .push(ActivityTerminalLog::dead_lettered(&row));
             if crate::trace::ENABLED {
-                quarantined.push(serde_json::json!({
+                observations.quarantined.push(serde_json::json!({
                     "activity_id": row.id,
                     "reason": "attempt_cap",
                 }));
@@ -585,8 +681,11 @@ where
         else {
             let message = format!("activity {} has invalid timeout or lease bounds", row.id);
             quarantine_candidate(connection, row.as_ref(), "invalid_bounds", &message, now).await?;
+            observations
+                .dead_letters
+                .push(ActivityTerminalLog::dead_lettered(&row));
             if crate::trace::ENABLED {
-                quarantined.push(serde_json::json!({
+                observations.quarantined.push(serde_json::json!({
                     "activity_id": row.id,
                     "reason": "invalid_bounds",
                 }));
@@ -599,8 +698,11 @@ where
                 let message = format!("activity {} has an invalid retry policy: {error}", row.id);
                 quarantine_candidate(connection, row.as_ref(), "invalid_bounds", &message, now)
                     .await?;
+                observations
+                    .dead_letters
+                    .push(ActivityTerminalLog::dead_lettered(&row));
                 if crate::trace::ENABLED {
-                    quarantined.push(serde_json::json!({
+                    observations.quarantined.push(serde_json::json!({
                         "activity_id": row.id,
                         "reason": "invalid_bounds",
                     }));
@@ -955,9 +1057,9 @@ where
                             trace,
                         }| {
                 crate::trace::actor(actor);
-                let trace =
+                let (trace, terminal_log) =
                     finish_on_connection(connection, scope, trace, &finished, outcome).await?;
-                Ok(trace.commit(()))
+                Ok(trace.commit(terminal_log))
             },
         )
         .await;
@@ -969,7 +1071,10 @@ where
                 return Ok(());
             }
         }
-        result
+        if let Some(terminal_log) = result? {
+            terminal_log.emit();
+        }
+        Ok(())
     }
 }
 
@@ -1421,6 +1526,7 @@ async fn reconcile_expired<'t>(
     scope: TxScope<'_>,
     topic: &'t str,
     now: DbMillis,
+    dead_letters: &mut Vec<ActivityTerminalLog>,
 ) -> Result<TopicReconciled<'t>, DurableError> {
     let mut reconciled = Vec::new();
     let mut unsettled = Vec::new();
@@ -1594,6 +1700,9 @@ async fn reconcile_expired<'t>(
             .await?;
             crate::trace::touch_wf(row.workflow_id);
         }
+        if exhausted {
+            dead_letters.push(ActivityTerminalLog::dead_lettered(&row));
+        }
         crate::trace::touch_act(row.id);
         crate::trace::touch_att(row.id, row.attempt_count);
         if crate::trace::ENABLED {
@@ -1756,7 +1865,7 @@ async fn finish_on_connection<'tx>(
     trace: Trace<'tx, Undeclared>,
     claim: &ActivityClaim,
     outcome: ExecutionOutcome,
-) -> Result<Trace<'tx, Declared>, DurableError> {
+) -> Result<(Trace<'tx, Declared>, Option<ActivityTerminalLog>), DurableError> {
     durable_workflow::table
         .find(claim.row.workflow_id)
         .for_update()
@@ -1785,12 +1894,8 @@ async fn finish_on_connection<'tx>(
                 })?)?;
             let message = row.last_error_message.clone().unwrap_or_default();
             let settled = settle_revoked(connection, row.as_ref(), outcome, &message, now).await?;
-            Ok(declare_finish(
-                trace,
-                claim,
-                "revoked",
-                Some(settled.available_at),
-            ))
+            let trace = declare_finish(trace, claim, "revoked", Some(settled.available_at));
+            Ok((trace, None))
         }
         (ActivityStatus::Running, ExecutionOutcome::Revoked) => {
             Err(DurableError::InvalidState(format!(
@@ -1834,14 +1939,22 @@ async fn finish_on_connection<'tx>(
             .await?;
             let trace = declare_finish(trace, claim, "succeeded", None);
             wake_workflow(connection, claim, output, now).await?;
-            Ok(trace)
+            let recovery = row.replaces_activity_id.map(|replaced_activity_id| {
+                ActivityTerminalLog::Recovered {
+                    activity_id: row.id,
+                    workflow_id: row.workflow_id,
+                    replaced_activity_id,
+                }
+            });
+            Ok((trace, recovery))
         }
         (ActivityStatus::Running, ExecutionOutcome::Retryable(error)) => {
             let (category, message) = activity_error_parts(error);
             if claim.attempt_number >= claim.row.max_attempts {
                 let trace = declare_finish(trace, claim, "retryable", None);
-                dead_letter(connection, claim, row.as_ref(), &category, &message, now).await?;
-                Ok(trace)
+                let log =
+                    dead_letter(connection, claim, row.as_ref(), &category, &message, now).await?;
+                Ok((trace, Some(log)))
             } else {
                 let retry_policy = claim.retry_policy;
                 let attempt = u32::try_from(claim.attempt_number).map_err(|_| {
@@ -1884,14 +1997,15 @@ async fn finish_on_connection<'tx>(
                     now,
                 )
                 .await?;
-                Ok(trace)
+                Ok((trace, None))
             }
         }
         (ActivityStatus::Running, ExecutionOutcome::Permanent(error)) => {
             let (category, message) = activity_error_parts(error);
             let trace = declare_finish(trace, claim, "permanent", None);
-            dead_letter(connection, claim, row.as_ref(), &category, &message, now).await?;
-            Ok(trace)
+            let log =
+                dead_letter(connection, claim, row.as_ref(), &category, &message, now).await?;
+            Ok((trace, Some(log)))
         }
     }
 }
@@ -1903,7 +2017,7 @@ async fn dead_letter(
     category: &str,
     message: &str,
     now: DbMillis,
-) -> Result<(), DurableError> {
+) -> Result<ActivityTerminalLog, DurableError> {
     let changed = diesel::update(fenced_activity!(claim))
         .set((
             durable_activity::status.eq(ActivityStatus::DeadLettered),
@@ -1926,7 +2040,8 @@ async fn dead_letter(
         now,
     )
     .await?;
-    block_workflow(connection, row, category, message, now).await
+    block_workflow(connection, row, category, message, now).await?;
+    Ok(ActivityTerminalLog::dead_lettered(row.row()))
 }
 
 async fn finish_attempt(

@@ -120,6 +120,8 @@ pub struct HealthScanReport {
 }
 
 impl HealthScanReport {
+    /// Log operational conditions detected by this scan. Terminal records stay
+    /// in the report as inventory. Their owning transitions log occurrences.
     pub fn emit(&self) {
         for alert in &self.alerts {
             match alert {
@@ -143,34 +145,8 @@ impl HealthScanReport {
                     captured_at = self.captured_at,
                     "durable workflow health alert"
                 ),
-                HealthAlert::ActivationExhausted {
-                    workflow_id,
-                    kind,
-                    version,
-                } => tracing::error!(
-                    alert_kind = "activation_exhausted",
-                    workflow_id = workflow_id.get(),
-                    definition_kind = %kind,
-                    definition_version = *version,
-                    captured_at = self.captured_at,
-                    "durable workflow health alert"
-                ),
-                HealthAlert::ActivityDeadLettered {
-                    activity_id,
-                    workflow_id,
-                    kind,
-                    version,
-                    topic,
-                } => tracing::error!(
-                    alert_kind = "activity_dead_lettered",
-                    workflow_id = workflow_id.get(),
-                    activity_id = activity_id.get(),
-                    definition_kind = %kind,
-                    definition_version = *version,
-                    topic = %topic,
-                    captured_at = self.captured_at,
-                    "durable workflow health alert"
-                ),
+                HealthAlert::ActivationExhausted { .. }
+                | HealthAlert::ActivityDeadLettered { .. } => {}
                 HealthAlert::StaleWorkflow {
                     workflow_id,
                     kind,
