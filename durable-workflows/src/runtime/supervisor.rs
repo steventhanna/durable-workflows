@@ -381,7 +381,9 @@ where
         let forced_cancellation = CancellationToken::new();
         let completion = CancellationToken::new();
         let (activity_executions, activity_execution_collector) = ActivityExecutionManager::new();
+        let coordinator_wake = CoordinatorWake(Arc::new(Notify::new()));
         let parts = Arc::new(RuntimeParts {
+            coordinator_wake: coordinator_wake.clone(),
             pool: self.pool,
             context: self.context,
             workflows: self.workflows,
@@ -404,6 +406,7 @@ where
             supervise(parts, activity_execution_collector).await
         });
         Ok(RuntimeHandle {
+            coordinator_wake,
             cancellation,
             forced_cancellation,
             completion,
@@ -414,7 +417,33 @@ where
     }
 }
 
+/// A hint to one runtime's workflow coordinator. Clones share only the
+/// notification and do not keep the runtime alive.
+#[derive(Clone)]
+pub struct CoordinatorWake(Arc<Notify>);
+
+impl CoordinatorWake {
+    /// Ask the coordinator to check for ready workflows after the outermost
+    /// transaction commits successfully. An earlier hint can be consumed
+    /// before the work is visible. Pending hints coalesce into one permit.
+    ///
+    /// This does not guarantee a claim. The runtime still polls for work
+    /// committed elsewhere or without a hint. After shutdown this is harmless.
+    pub fn notify_one(&self) {
+        self.0.notify_one();
+    }
+
+    async fn wait(&self, cancellation: &CancellationToken, idle_delay: Duration) {
+        tokio::select! {
+            () = cancellation.cancelled() => {},
+            () = self.0.notified() => {},
+            () = tokio::time::sleep(idle_delay) => {},
+        }
+    }
+}
+
 pub struct RuntimeHandle {
+    coordinator_wake: CoordinatorWake,
     cancellation: CancellationToken,
     forced_cancellation: CancellationToken,
     completion: CancellationToken,
@@ -432,6 +461,12 @@ impl Drop for RuntimeHandle {
 }
 
 impl RuntimeHandle {
+    /// Share this runtime's wake handle with local producers. Obtain a new
+    /// handle when replacing the runtime.
+    pub fn coordinator_wake(&self) -> CoordinatorWake {
+        self.coordinator_wake.clone()
+    }
+
     pub fn cancellation_token(&self) -> CancellationToken {
         self.cancellation.clone()
     }
@@ -493,6 +528,7 @@ impl RuntimeHandle {
 }
 
 struct RuntimeParts<C> {
+    coordinator_wake: CoordinatorWake,
     pool: DurablePool,
     context: Arc<C>,
     workflows: Arc<WorkflowRegistry<C>>,
@@ -1214,7 +1250,12 @@ where
                 }
                 match coordinator.activate_one().await? {
                     Some(_) => parts.activation_wake.notify_one(),
-                    None => wait_for_work(&parts.cancellation, parts.config.idle_delay).await,
+                    None => {
+                        parts
+                            .coordinator_wake
+                            .wait(&parts.cancellation, parts.config.idle_delay)
+                            .await
+                    }
                 }
             }
         }
@@ -1488,6 +1529,46 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn coordinator_wake_coalesces_before_wait_and_preserves_poll_interval() {
+        let wake = CoordinatorWake(Arc::new(Notify::new()));
+        let cancellation = CancellationToken::new();
+        let delay = Duration::from_secs(2);
+        let start = tokio::time::Instant::now();
+        for _ in 0..100 {
+            wake.notify_one();
+        }
+        wake.wait(&cancellation, delay).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        wake.wait(&cancellation, delay).await;
+        assert_eq!(start.elapsed(), delay);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coordinator_wake_interrupts_only_its_runtime_and_allows_shutdown() {
+        let wake = CoordinatorWake(Arc::new(Notify::new()));
+        let other = CoordinatorWake(Arc::new(Notify::new()));
+        let cancellation = CancellationToken::new();
+        let delay = Duration::from_secs(2);
+        let start = tokio::time::Instant::now();
+        let producer = wake.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            producer.notify_one();
+        });
+        wake.wait(&cancellation, delay).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
+
+        wake.notify_one();
+        let shutdown = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            shutdown.cancel();
+        });
+        other.wait(&cancellation, delay).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+    }
 
     async fn test_activity_execution_manager() -> (
         ActivityExecutionManager,

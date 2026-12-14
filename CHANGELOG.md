@@ -34,6 +34,10 @@ production on MySQL since August 2026.
 
 ### Added
 
+- `RuntimeHandle::coordinator_wake()` gives local producers a cloneable
+  handle to wake the idle workflow coordinator with `notify_one()` after
+  a successful commit. Periodic polling continues at the configured interval.
+
 - Journaled workflows written as `async fn` with `#[durable_flow]`, and
   derive macros for workflows, activities and schedules (`DurableWorkflow`,
   `DurableActivity`, `DurableSchedule`).
