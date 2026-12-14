@@ -560,9 +560,13 @@ Retryable errors (database, pool, serialization) end the task
 (`src/runtime/supervisor.rs` `run_task`, `schedule_error_is_retryable`); others are alerted and
 retried next tick.
 
-**T-S1 reconcile state** (`src/schedule.rs` `ScheduleRegistry::reconcile_state`): `INSERT IGNORE` a
-state row with cursor `next_after(now)`; lock it `FOR UPDATE`; persisted
-version greater → `NewerPersisted` (T-S2 returns Conflict); equal version with
+**T-S1 reconcile state** (`src/schedule.rs` `ScheduleRegistry::reconcile_state`):
+read the state row `FOR UPDATE`. If it is missing, insert it with cursor
+`next_after(now)` and commit. If a competing initializer inserted the row,
+finish the insert transaction before locking the winner's row in a fresh
+transaction. On MySQL an ignored duplicate can hold a shared lock and two
+initializers could deadlock if both tried to promote that lock.
+With the state row locked, persisted version greater → `NewerPersisted` (T-S2 returns Conflict); equal version with
 different fingerprint → Conflict; smaller → overwrite version and fingerprint,
 and set the cursor to the first new-calendar occurrence strictly after `now`
 as an instant and strictly after the last materialized local occurrence
