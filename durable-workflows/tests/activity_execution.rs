@@ -1,4 +1,7 @@
 use durable_workflows::DbMillis;
+#[cfg(not(feature = "trace-model"))]
+#[path = "activity_execution/runtime_cost.rs"]
+mod runtime_cost;
 mod support;
 
 use std::{

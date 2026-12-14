@@ -87,3 +87,5 @@ model; CI runs it in the `trace-check` job. Run it locally with
 `spec/traces/expected.json` when a change moves traces on purpose. See
 [`docs/TRACE_CHECKING.md`](docs/TRACE_CHECKING.md). A change that fixes a known gap removes the `#[ignore]` from its
 test in `durable-workflows/tests/gaps.rs`.
+
+See [Measuring recurring runtime work](docs/RUNTIME_COST.md) for statement budgets, disposable history benchmarks and concurrent recovery checks.
