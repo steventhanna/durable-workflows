@@ -170,7 +170,7 @@ scripts/trace-pipeline.sh postgres --update-baseline
 ## The workload
 
 `durable-workflows/tests/trace_workload.rs` is a concurrent, seeded
-workload (design §9(b)). Each seed runs 2 or 3 real runtimes on one pool with
+workload (design §9(b)). Each seed runs 2 or 3 real runtimes with separate pools with
 short leases (workflow 2 s; activity lease 3 s, timeout 1 s, heartbeat
 500 ms) and two topics (caps 1 and 2). A driver loop, every 200–800 ms,
 starts a workflow (some with a deduplication key), cancels one, pauses or
@@ -182,8 +182,8 @@ two domain keys, Complete; children nest two deep) are drawn from the seed
 keyed by (workflow id, command sequence), so a replay after a crash takes
 the same step. Activity outcomes (success, retryable, permanent, a hang past
 the timeout, a slow success that heartbeats) are keyed by (activity id,
-attempt). Some steps outlast the workflow lease once, so another runtime
-recovers the workflow and the first misses its fence. The database clock is
+attempt). Some steps exceed the step timeout once and are retried. Crashes leave
+leases for surviving runtimes to recover. The database clock is
 real time (no `fake-clock` freeze).
 
 A seed runs `DURABLE_TRACE_WORKLOAD_SECS` seconds (default 20) and stops
@@ -192,7 +192,13 @@ tests asserts that its trace holds a `Crash`, a `TC1_Claim` that recovered a
 workflow lease, a `TW1_Claim` that reconciled an activity lease and a fence
 miss (`TW3_FenceMiss`, `TW2_FenceMiss` or `CoordFenceMiss`); the driver aims
 crashes at lease holders and cancels and pauses at workflows whose activity
-is running, so each seed covers all four. `DURABLE_TRACE_WORKLOAD_SEEDS=N`
+is running. If no fence miss has occurred halfway through a run, the driver
+holds the next step, cancels its running workflow through the store, then
+releases it. The probe checks for a coordinator fence miss with that
+workflow ID and lease token (S2). It exercises cancellation of the
+workflow's own claim (S25). The probe makes no assertion about a child cascade.
+
+`DURABLE_TRACE_WORKLOAD_SEEDS=N`
 adds seeds 5..=N (`workload_extra_seeds`, four at a time, traces named
 `workload_seed_<n>`); those assert only a crash.
 
