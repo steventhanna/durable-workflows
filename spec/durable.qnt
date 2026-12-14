@@ -174,8 +174,9 @@ module durable {
     lastIssuedWf: int -> int, lastIssuedAct: int -> int, taskErrors: int -> int,
     // Coordinator restart budget; dispatcher errors have no modeled action.
     // Only faults spend it (LC1_NoEvent). A transient database failure
-    // (rollback or outage) commits nothing, so it is a stutter step here,
-    // and it costs no budget (supervisor.rs, INVARIANTS §2.1).
+    // costs no budget. The failure notification is a stutter step here.
+    // If a COMMIT reply is lost, the underlying transaction can still
+    // commit and is modeled by its usual action (INVARIANTS §2.1).
     coordErrors: int -> int
   }
 

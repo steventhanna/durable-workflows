@@ -302,6 +302,32 @@ mod tests {
         QueryError::DatabaseError(kind, Box::new(message.to_string()))
     }
 
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_query_reset_is_unavailable_even_during_commit() {
+        for message in [
+            "rpc error: code = Unknown desc = connection error: desc = \"read tcp \
+             192.0.2.1:3306->192.0.2.2:12345: read: connection reset by peer\"",
+            "target: example.0.primary: vttablet: rpc error: code = Unknown desc = \
+             connection error: desc = \"read: connection reset by peer\"",
+            "Connection error: Connection reset by peer",
+            "Input/output error: Input/output error: Connection reset by peer (os error 104)",
+        ] {
+            let reset = || database(DatabaseErrorKind::Unknown, message);
+            for error in [
+                reset(),
+                QueryError::RollbackErrorOnCommit {
+                    rollback_error: Box::new(QueryError::BrokenTransactionManager),
+                    commit_error: Box::new(reset()),
+                },
+            ] {
+                let error = DurableError::from(error);
+                assert_eq!(error.transience(), Some(Transience::Unavailable), "{error}");
+                assert!(!error.is_transient(), "{error}");
+            }
+        }
+    }
+
     #[test]
     fn transience_separates_rollbacks_from_an_unavailable_database() {
         let rolled_back = DurableError::Database(database(
