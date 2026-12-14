@@ -309,7 +309,14 @@ reporting rule does not change any modeled transition.
 ### 2.2 Coordinator (`run_task` Coordinator, `src/runtime/supervisor.rs`)
 
 Per iteration: `activate_one` (`src/runtime/coordinator.rs`). If no
-claim, sleep `idle_delay` (2 s). A lost fence (`FencedWrite`) or a transient
+claim, wait up to `idle_delay` (2 s) or until cancellation. After a successful
+outer commit, a local producer can interrupt this wait with
+`RuntimeHandle::coordinator_wake().notify_one()`. A hint arriving before the
+wait leaves one permit, even for a burst. The coordinator always repeats
+T-C1 to discover work. L1 still relies on polling across processes and
+restarts. The hint changes no modeled transition.
+
+A lost fence (`FencedWrite`) or a transient
 database error (deadlock, serialization failure, lock wait timeout;
 `DurableError::is_transient`, `Transience::RolledBack`) from T-C2 or T-C3 is logged and the loop goes
 on: an operator action or lease recovery already moved the row on, or the

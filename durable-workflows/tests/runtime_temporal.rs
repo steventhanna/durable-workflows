@@ -274,3 +274,49 @@ async fn runtime_supervises_temporal_sources_isolates_schedules_and_stops_cleanl
     let mut connection = pool.get().await.expect("cleanup connection");
     support::drop_durable_tables(&mut connection).await;
 }
+
+#[tokio::test]
+async fn coordinator_wake_picks_up_committed_work_during_idle_delay() {
+    let Some(pool) = support::fresh_pool().await else {
+        return;
+    };
+    let workflows = durable_workflows::register_durable_workflows!((); TemporalRuntimeWorkflow)
+        .expect("workflow registry");
+    let handle = DurableRuntime::new(
+        pool.clone(),
+        Arc::new(()),
+        Arc::new(workflows),
+        Arc::new(ActivityRegistry::new()),
+        Arc::new(TopicRegistry::new()),
+        "coordinator-wake",
+        RuntimeConfig::default().with_idle_delay(Duration::from_secs(30)),
+    )
+    .expect("runtime definition")
+    .spawn()
+    .await
+    .expect("runtime ready");
+    let wake = handle.coordinator_wake();
+
+    // Let the initial empty claim finish. A second start also exercises
+    // delivery if the coordinator was still starting during the first.
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let id = start_workflow(&pool).await;
+        wake.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while event_count(&pool, id, "workflow_succeeded").await == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("workflow completed before the next idle poll");
+    }
+
+    handle
+        .shutdown(Duration::from_secs(2))
+        .await
+        .expect("shutdown");
+    wake.notify_one();
+    let mut connection = pool.get().await.expect("test connection");
+    support::drop_durable_tables(&mut connection).await;
+}

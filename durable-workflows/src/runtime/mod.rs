@@ -11,7 +11,7 @@ pub use coordinator::{CoordinatorConfig, WorkflowClaim, WorkflowCoordinator};
 pub(crate) use schedule_materializer::active_workflow_count;
 pub use schedule_materializer::{ScheduleMaterializationReport, ScheduleMaterializer};
 pub use supervisor::{
-    DurableRuntime, HealthAlertSink, RuntimeConfig, RuntimeHandle, RuntimeShutdownError,
-    RuntimeTaskError,
+    CoordinatorWake, DurableRuntime, HealthAlertSink, RuntimeConfig, RuntimeHandle,
+    RuntimeShutdownError, RuntimeTaskError,
 };
 pub use temporal::{ApprovalExpiryMaterializer, TimerMaterializer};
