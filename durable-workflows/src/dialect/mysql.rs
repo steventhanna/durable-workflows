@@ -20,6 +20,9 @@ diesel::define_sql_function! {
     fn last_insert_id() -> diesel::sql_types::Bigint;
 }
 
+// MySQL requires the fractional precision to be a literal.
+pub(super) const NOW_SQL: &str = "UTC_TIMESTAMP(3)";
+
 /// Library-owned transaction, pinned to READ COMMITTED.
 ///
 /// Only for a connection the library checked out from its pool: the
@@ -44,17 +47,6 @@ where
     connection
         .transaction(async move |connection| crate::tx::enter(connection, callback).await)
         .await
-}
-
-pub(crate) async fn now_millis(connection: &mut DurableConnection) -> Result<i64, DurableError> {
-    // MySQL requires the fractional precision to be a literal, so Diesel's
-    // bind-parameter SQL-function macro cannot represent UTC_TIMESTAMP(3).
-    let now = diesel::select(diesel::dsl::sql::<diesel::sql_types::Timestamp>(
-        "UTC_TIMESTAMP(3)",
-    ))
-    .get_result::<chrono::NaiveDateTime>(connection)
-    .await?;
-    Ok(now.and_utc().timestamp_millis())
 }
 
 pub(crate) async fn insert_workflow(

@@ -465,16 +465,22 @@ where
                 crate::trace::actor(&worker_id);
 
                 let lease_sample_started = tokio::time::Instant::now();
-                let now = persistence::database_now_millis(connection).await?;
+                let queues = topic_queues(connection, &locked_topics).await?;
+                let Some(first) = queues.as_slice().first() else {
+                    return Ok(trace.unchanged((Vec::new(), Vec::new())));
+                };
+                let now =
+                    DbMillis::from_database_millis(first.sampled_at.and_utc().timestamp_millis());
+                crate::trace::sample_now(now.get());
                 let mut claims: Vec<ActivityClaim> = Vec::with_capacity(limit);
                 let mut reconciled = Vec::new();
                 let mut observations = ClaimObservations::default();
-                let queues = topic_queues(connection, &locked_topics).await?;
                 for TopicQueue {
                     topic,
                     persisted_limit,
                     has_holders,
                     has_pending,
+                    ..
                 } in queues
                 {
                     let in_flight = if has_holders {
@@ -1497,6 +1503,7 @@ struct TopicQueue {
     persisted_limit: i32,
     has_holders: bool,
     has_pending: bool,
+    sampled_at: chrono::NaiveDateTime,
 }
 
 /// Probe after acquiring *all* topic locks. Only a claim can add a slot
@@ -1533,6 +1540,11 @@ async fn topic_queues(
     // A single existence check also bounds the probe for a large delayed
     // backlog. The candidate query still checks eligibility at the sampled now.
     let has_pending = has_status(ActivityStatus::Pending);
+    // An uncorrelated scalar SELECT returns exactly one timestamp for the
+    // sweep, after all locks are held, without a separate clock round trip.
+    let sampled_at = diesel::select(crate::dialect::now_timestamp())
+        .single_value()
+        .assume_not_null();
     Ok(durable_topic_lock::table
         .filter(durable_topic_lock::topic.eq_any(topics))
         .order(durable_topic_lock::topic.asc())
@@ -1541,6 +1553,7 @@ async fn topic_queues(
             durable_topic_lock::max_concurrency,
             has_status(first).or(has_status(second)),
             has_pending,
+            sampled_at,
         ))
         .load(connection)
         .await?)
