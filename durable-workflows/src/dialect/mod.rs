@@ -37,6 +37,20 @@ mod postgres;
 #[cfg(feature = "postgres")]
 pub(crate) use postgres::*;
 
+pub(crate) fn now_timestamp() -> diesel::expression::SqlLiteral<diesel::sql_types::Timestamp> {
+    diesel::dsl::sql(NOW_SQL)
+}
+
+pub(crate) async fn now_millis(
+    connection: &mut crate::DurableConnection,
+) -> Result<i64, crate::DurableError> {
+    use diesel_async::RunQueryDsl;
+    let now = diesel::select(now_timestamp())
+        .get_result::<chrono::NaiveDateTime>(connection)
+        .await?;
+    Ok(now.and_utc().timestamp_millis())
+}
+
 pub(crate) enum WorkflowInsert {
     Inserted(crate::WorkflowId),
     DeduplicationConflict,

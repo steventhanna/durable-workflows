@@ -19,12 +19,12 @@ use crate::{
 // `now()` is the transaction start time; callers sample the clock after
 // waiting on row locks, so the clock must be read at call time.
 #[cfg(not(feature = "fake-clock"))]
-const NOW_SQL: &str = "clock_timestamp() AT TIME ZONE 'UTC'";
+pub(super) const NOW_SQL: &str = "clock_timestamp() AT TIME ZONE 'UTC'";
 
 // Tests freeze the clock per session with
 // `SELECT set_config('durable.fake_now_millis', '<millis>', false)`.
 #[cfg(feature = "fake-clock")]
-const NOW_SQL: &str = "COALESCE(\
+pub(super) const NOW_SQL: &str = "COALESCE(\
      to_timestamp(NULLIF(current_setting('durable.fake_now_millis', true), '')::bigint / 1000.0) \
      AT TIME ZONE 'UTC', \
      clock_timestamp() AT TIME ZONE 'UTC')";
@@ -48,13 +48,6 @@ where
         .read_committed()
         .run(async move |connection| crate::tx::enter(connection, callback).await)
         .await
-}
-
-pub(crate) async fn now_millis(connection: &mut DurableConnection) -> Result<i64, DurableError> {
-    let now = diesel::select(diesel::dsl::sql::<diesel::sql_types::Timestamp>(NOW_SQL))
-        .get_result::<chrono::NaiveDateTime>(connection)
-        .await?;
-    Ok(now.and_utc().timestamp_millis())
 }
 
 pub(crate) async fn insert_workflow(

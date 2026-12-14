@@ -420,9 +420,10 @@ otherwise T-W1 and spawn one execution task per claim. Empty sweeps back off
 transaction:
 1. Lock **all** registered topic rows `FOR UPDATE SKIP LOCKED`, ordered by
    topic. If any is missing, return no claims (`ActivityWorker::claim_batch`).
-2. Sample the local monotonic instant, then `now` ← DB (`ActivityWorker::claim_batch`).
-   With every topic locked, one consistent read probes each topic for lease
-   holders and pending work using the claim index. Only a claim can create
+2. With every topic locked, sample the local monotonic instant. One
+   consistent read samples the database clock and probes each topic for
+   lease holders and pending work using the claim index. The entire sweep
+   uses the same database sample as `now`. Only a claim can create
    a slot holder, and every slot holder holds a lease. A negative lease
    probe therefore proves zero in flight until this sweep claims on the topic
    (S17). A positive probe always takes the reconciliation and recount path,
