@@ -1,14 +1,18 @@
 use std::{
     io,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        OnceLock,
+    },
 };
 
 use diesel::{ExpressionMethods, JoinOnDsl, NullableExpressionMethods};
 use durable_workflows::{
     schema::{durable_activity, durable_activity_attempt, durable_schedule_run, durable_workflow},
-    ActivityCommand, ActivityContext, ActivityError, ActivityHandler, ActivityTopic, DbMillis,
-    DurableActivity, DurableError, DurableSchedule, MisfirePolicy, OverlapPolicy, ProgressEvent,
-    ProgressReporter, RetryPolicy, ScheduleHandler, ScheduleRegistry, ScheduleRunId, WorkflowId,
+    ActivityCommand, ActivityContext, ActivityError, ActivityHandler, ActivityId, ActivityTopic,
+    DbMillis, DurableActivity, DurableError, DurableSchedule, MisfirePolicy, OverlapPolicy,
+    ProgressEvent, ProgressReporter, RetryPolicy, ScheduleHandler, ScheduleRegistry, ScheduleRunId,
+    WorkflowId,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -21,7 +25,8 @@ const QUERY_RESETS: usize = 4;
 #[derive(Default)]
 struct Context {
     schedule_calls: AtomicUsize,
-    reporters: Mutex<Vec<ProgressReporter>>,
+    first_workflow: OnceLock<WorkflowId>,
+    reporters: Mutex<Vec<(ActivityId, ProgressReporter)>>,
 }
 
 struct Schedule;
@@ -54,13 +59,15 @@ impl ScheduleHandler for Schedule {
             )
             .into());
         }
-        Ok(DurableStore::start_with_conn(
+        let workflow_id = DurableStore::start_with_conn(
             connection,
             &ScheduledWorkflow,
             StartOptions::default().with_schedule_run_id(schedule_run_id),
         )
         .await?
-        .workflow_id)
+        .workflow_id;
+        context.first_workflow.get_or_init(|| workflow_id);
+        Ok(workflow_id)
     }
 }
 
@@ -138,12 +145,13 @@ impl ActivityHandler for ScheduledActivity {
     type Output = ();
 
     async fn execute(&self, context: ActivityContext<'_, Context>) -> Result<(), ActivityError> {
-        context.application().reporters.lock().unwrap().push(
+        context.application().reporters.lock().unwrap().push((
+            context.activity_id().expect("activity id"),
             context
                 .progress_reporter()
                 .expect("activity reporter")
                 .clone(),
-        );
+        ));
         Ok(())
     }
 }
@@ -207,15 +215,18 @@ async fn mysql_resets_back_off_and_recover_after_a_lost_schedule_commit_reply() 
                         .on(durable_schedule_run::workflow_id.eq(durable_workflow::id.nullable())),
                 )
                 .filter(durable_schedule_run::schedule_key.eq(Schedule::KEY))
-                .filter(durable_workflow::status.eq("succeeded"))
                 .order(durable_schedule_run::scheduled_for)
                 .limit(2)
-                .select((durable_schedule_run::scheduled_for, durable_workflow::id))
-                .load::<(DbMillis, WorkflowId)>(&mut connection)
+                .select((
+                    durable_schedule_run::scheduled_for,
+                    durable_workflow::id,
+                    durable_workflow::status,
+                ))
+                .load::<(DbMillis, WorkflowId, String)>(&mut connection)
                 .await
                 .expect("completed schedule runs");
-            // The second completed slot proves that the same poller resumed.
-            if runs.len() == 2 {
+            // Check the first slot even if later slots have already finished.
+            if runs.len() == 2 && runs.iter().all(|(_, _, status)| status == "succeeded") {
                 break runs;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -227,6 +238,7 @@ async fn mysql_resets_back_off_and_recover_after_a_lost_schedule_commit_reply() 
         lost_reply.as_ref().load(Ordering::Relaxed),
         "did not intercept COMMIT"
     );
+    assert_eq!(Some(&runs[0].1), context.first_workflow.get());
 
     let shutdown = handle
         .shutdown(Duration::from_secs(5))
@@ -246,7 +258,8 @@ async fn mysql_resets_back_off_and_recover_after_a_lost_schedule_commit_reply() 
         assert!(line.contains(RESET), "{line}");
     }
 
-    for (slot, workflow_id) in runs {
+    let reporters = std::mem::take(&mut *context.reporters.lock().unwrap());
+    for (slot, workflow_id, _) in runs {
         let occurrences = durable_schedule_run::table
             .filter(durable_schedule_run::schedule_key.eq(Schedule::KEY))
             .filter(durable_schedule_run::scheduled_for.eq(slot))
@@ -258,7 +271,7 @@ async fn mysql_resets_back_off_and_recover_after_a_lost_schedule_commit_reply() 
         let activities = durable_activity::table
             .filter(durable_activity::workflow_id.eq(workflow_id))
             .select((durable_activity::id, durable_activity::lease_token))
-            .load::<(durable_workflows::ActivityId, Option<String>)>(&mut connection)
+            .load::<(ActivityId, Option<String>)>(&mut connection)
             .await
             .expect("activities");
         let [(activity_id, None)] = activities.as_slice() else {
@@ -274,11 +287,9 @@ async fn mysql_resets_back_off_and_recover_after_a_lost_schedule_commit_reply() 
             .await
             .expect("activity attempts");
         assert_eq!(attempts, [(1, Some("succeeded".to_owned()))]);
-    }
-
-    let reporters = std::mem::take(&mut *context.reporters.lock().unwrap());
-    assert!(reporters.len() >= 2);
-    for reporter in reporters {
+        let mut executions = reporters.iter().filter(|(id, _)| id == activity_id);
+        let (_, reporter) = executions.next().expect("activity executed");
+        assert!(executions.next().is_none(), "activity executed twice");
         assert!(matches!(
             reporter
                 .report(ProgressEvent::new("probe", "stale attempt"))
