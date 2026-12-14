@@ -431,6 +431,126 @@ async fn opt_in_claim_timing_uses_the_payload_and_keeps_the_stored_command() {
 }
 
 #[tokio::test]
+async fn sparse_batch_probes_idle_topics_once_and_recovers_after_filling_the_batch() {
+    use diesel::connection::InstrumentationEvent;
+    use diesel_async::AsyncConnection;
+    use std::sync::{atomic::AtomicUsize, LazyLock};
+
+    let Some(pool) = support::fresh_pool_with_max_size(1).await else {
+        return;
+    };
+    #[derive(Clone, Copy)]
+    struct Idle(usize);
+    impl ActivityTopic for Idle {
+        fn key(self) -> &'static str {
+            static KEYS: LazyLock<[String; 41]> =
+                LazyLock::new(|| std::array::from_fn(|i| format!("idle-{i}")));
+            &KEYS[self.0]
+        }
+        fn max_concurrency(self) -> u32 {
+            1
+        }
+    }
+
+    let mut topics =
+        durable_workflows::register_durable_topics!(Topics::External, Topics::Other).unwrap();
+    for i in 0..41 {
+        topics.register(Idle(i)).unwrap();
+    }
+    let mut capacities: std::collections::HashMap<_, _> = topics
+        .definitions()
+        .into_iter()
+        .map(|d| (d.key, 1))
+        .collect();
+    let activities =
+        durable_workflows::register_durable_activities!(TestContext; TestActivity).unwrap();
+    let worker = durable_workflows::ActivityWorker::new(
+        pool.clone(),
+        Arc::new(TestContext::default()),
+        Arc::new(activities),
+        Arc::new(topics),
+        "sparse",
+        WorkerConfig::default(),
+    )
+    .unwrap();
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    pool.get()
+        .await
+        .unwrap()
+        .set_instrumentation(move |event: InstrumentationEvent<'_>| {
+            if let InstrumentationEvent::StartQuery { query, .. } = event {
+                let sql = query.to_string();
+                if sql.contains("SELECT") && sql.contains("durable_activity") {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+    assert!(worker.claim_batch(8, &capacities).await.unwrap().is_empty());
+    assert_eq!(reads.as_ref().load(Ordering::Relaxed), 1);
+
+    let (_, expired) = schedule_activity(&pool, "other", 1, 5_000, 10_000).await;
+    assert_eq!(
+        worker.claim_batch(8, &capacities).await.unwrap()[0].activity_id(),
+        expired
+    );
+    #[cfg(feature = "trace-model")]
+    durable_workflows::trace::record_local(
+        &pool,
+        "sparse",
+        durable_workflows::trace::Action::new("Crash", serde_json::json!({})),
+    )
+    .await;
+    let (_, ready) = schedule_activity(&pool, "external", 3, 5_000, 10_000).await;
+    let mut connection = pool.get().await.unwrap();
+    let past = support::expired_lease_at(&mut connection).await;
+    diesel::update(durable_activity::table.find(expired))
+        .set(durable_activity::lease_expires_at.eq(Some(DbMillis::from_database_millis(past))))
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    drop(connection);
+
+    capacities.insert("other".into(), 0);
+    let claims = worker.claim_batch(1, &capacities).await.unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].activity_id(), ready);
+    let mut connection = pool.get().await.unwrap();
+    let row = durable_activity::table
+        .find(expired)
+        .select(ActivityRow::as_select())
+        .first(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(row.status.as_str(), "dead_lettered");
+    assert!(row.lease_token.is_none());
+    support::drop_durable_tables(&mut connection).await;
+}
+
+#[tokio::test]
+async fn racing_single_and_batch_claims_share_the_last_slot() {
+    let Some(pool) = support::fresh_pool().await else {
+        return;
+    };
+    for _ in 0..2 {
+        schedule_activity(&pool, "external", 3, 5_000, 10_000).await;
+    }
+    let context = Arc::new(TestContext::default());
+    let single = worker(pool.clone(), context.clone(), "legacy");
+    let batch = worker(pool.clone(), context, "batch");
+    let capacities = [("external".to_string(), 2)].into_iter().collect();
+    let (one, many) = tokio::join!(
+        single.claim_one("external"),
+        batch.claim_batch(2, &capacities)
+    );
+    assert_eq!(usize::from(one.unwrap().is_some()) + many.unwrap().len(), 1);
+    assert!(batch.claim_batch(2, &capacities).await.unwrap().is_empty());
+    let mut connection = pool.get().await.unwrap();
+    support::drop_durable_tables(&mut connection).await;
+}
+
+#[tokio::test]
 async fn global_sweep_claims_a_bounded_batch_across_topics() {
     let Some(pool) = support::fresh_pool().await else {
         return;

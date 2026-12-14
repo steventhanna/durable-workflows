@@ -456,11 +456,8 @@ where
                     .order(durable_topic_lock::topic.asc())
                     .for_update()
                     .skip_locked()
-                    .select((
-                        durable_topic_lock::topic,
-                        durable_topic_lock::max_concurrency,
-                    ))
-                    .load::<(String, i32)>(connection)
+                    .select(durable_topic_lock::topic)
+                    .load::<String>(connection)
                     .await?;
                 if locked_topics.len() != registered_topics.len() {
                     return Ok(trace.unchanged((Vec::<ActivityClaim>::new(), Vec::new())));
@@ -472,17 +469,29 @@ where
                 let mut claims: Vec<ActivityClaim> = Vec::with_capacity(limit);
                 let mut reconciled = Vec::new();
                 let mut observations = ClaimObservations::default();
-                for (topic, persisted_limit) in locked_topics {
-                    let topic_reconciled = reconcile_expired(
-                        connection,
-                        scope,
-                        &topic,
-                        now,
-                        &mut observations.dead_letters,
-                    )
-                    .await?;
-                    let in_flight = topic_reconciled.in_flight(connection, now).await?;
-                    reconciled.extend(topic_reconciled.rows);
+                let queues = topic_queues(connection, &locked_topics).await?;
+                for TopicQueue {
+                    topic,
+                    persisted_limit,
+                    has_holders,
+                    has_pending,
+                } in queues
+                {
+                    let in_flight = if has_holders {
+                        let topic_reconciled = reconcile_expired(
+                            connection,
+                            scope,
+                            &topic,
+                            now,
+                            &mut observations.dead_letters,
+                        )
+                        .await?;
+                        let count = topic_reconciled.in_flight(connection, now).await?;
+                        reconciled.extend(topic_reconciled.rows);
+                        count
+                    } else {
+                        0
+                    };
                     let global_available =
                         i64::from(persisted_limit).saturating_sub(in_flight).max(0) as usize;
                     let wanted = global_available
@@ -507,12 +516,6 @@ where
                         continue;
                     }
 
-                    let mut pending = durable_activity::table
-                        .inner_join(
-                            durable_workflow::table
-                                .on(durable_workflow::id.eq(durable_activity::workflow_id)),
-                        )
-                        .into_boxed::<crate::Db>();
                     let mut definitions = local_definitions.iter();
                     let Some((kind, version)) = definitions.next() else {
                         let step = declare_activity_claims(
@@ -524,6 +527,16 @@ where
                         );
                         return Ok(step.commit((claims, observations.dead_letters)));
                     };
+                    // Reconciliation can make a retry or revoked attempt due now.
+                    if !has_holders && !has_pending {
+                        continue;
+                    }
+                    let mut pending = durable_activity::table
+                        .inner_join(
+                            durable_workflow::table
+                                .on(durable_workflow::id.eq(durable_activity::workflow_id)),
+                        )
+                        .into_boxed::<crate::Db>();
                     pending = pending.filter(
                         durable_activity::kind
                             .eq(kind)
@@ -1476,6 +1489,61 @@ fn log_cleanup_result(result: &HandlerResult, context: &'static str) {
             );
         }
     }
+}
+
+#[derive(diesel::Queryable)]
+struct TopicQueue {
+    topic: String,
+    persisted_limit: i32,
+    has_holders: bool,
+    has_pending: bool,
+}
+
+/// Probe after acquiring *all* topic locks. Only a claim can add a slot
+/// holder, so an empty holder set stays empty until commit (S17). A positive
+/// probe still needs reconciliation and its fresh count: a concurrent heartbeat
+/// may revive an expired lease (G7). Work enqueued after this read, like work
+/// enqueued after a candidate scan, is eligible on the next sweep.
+async fn topic_queues(
+    connection: &mut crate::DurableConnection,
+    topics: &[String],
+) -> Result<Vec<TopicQueue>, DurableError> {
+    // Equality on both leading columns of idx_durable_activity_claim matters:
+    // MySQL can scan the entire topic history for a correlated status IN (...).
+    // Probe every lease status, and require that this covers every slot holder.
+    const {
+        let [a, b] = ActivityStatus::SLOT_HOLDERS;
+        assert!(a.holds_lease() && b.holds_lease());
+    }
+    let [first, second] = ActivityStatus::LEASE_HOLDERS;
+    let activities =
+        durable_activity::table.filter(durable_activity::topic.eq(durable_topic_lock::topic));
+    let has_status = |status: ActivityStatus| {
+        activities
+            .filter(durable_activity::status.eq(status))
+            // With skewed history MySQL can otherwise choose the topic-only
+            // prefix of idx_durable_activity_topic_completed. Postgres treats
+            // this optimizer hint as a comment.
+            .select(diesel::dsl::sql::<diesel::sql_types::Integer>(
+                "/*+ INDEX(durable_activity idx_durable_activity_claim) */ 1",
+            ))
+            .single_value()
+            .is_not_null()
+    };
+    // A single existence check also bounds the probe for a large delayed
+    // backlog. The candidate query still checks eligibility at the sampled now.
+    let has_pending = has_status(ActivityStatus::Pending);
+    Ok(durable_topic_lock::table
+        .filter(durable_topic_lock::topic.eq_any(topics))
+        .order(durable_topic_lock::topic.asc())
+        .select((
+            durable_topic_lock::topic,
+            durable_topic_lock::max_concurrency,
+            has_status(first).or(has_status(second)),
+            has_pending,
+        ))
+        .load(connection)
+        .await?)
 }
 
 /// One topic's lease reconciliation in a T-W1. The topic's `in_flight`

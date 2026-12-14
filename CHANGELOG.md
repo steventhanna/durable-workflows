@@ -14,6 +14,10 @@ production on MySQL since August 2026.
 
 ### Fixed
 
+- Batch activity claims check idle topics in one read after acquiring the
+  topic locks. Topics with lease holders still reconcile expired attempts
+  and count occupied slots before claiming work.
+
 - Acquire the schedule state row exclusively before reconciliation to avoid
   shared lock upgrades between concurrent MySQL pollers.
 
