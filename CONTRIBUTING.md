@@ -46,6 +46,43 @@ DURABLE_WORKFLOWS_SKIP_DB_TESTS=1 cargo test --workspace --no-default-features \
     --features durable-workflows/mysql,durable-workflows/fake-clock
 ```
 
+## Checking PostgreSQL health plans
+
+The PostgreSQL suite exercises repeated health scans on a single connection
+under automatic, forced custom and forced generic planning. It checks that
+unknown active definitions remain visible, terminal history stays out of
+readiness and stale activity alerts respect the inclusive expiry cutoff,
+null expiries, ID order and limit.
+
+For larger histories, use a disposable PostgreSQL test server and set the
+test URL as above. Each size creates a fresh database. Run sequentially.
+
+```sh
+for rows in 10000 100000 1000000; do
+  HISTORY_ROWS="$rows" cargo test -p durable-workflows --no-default-features \
+    --features postgres,fake-clock --test postgres_health compare_health_plans \
+    -- --exact --ignored --nocapture
+done
+```
+
+Each mode warms up for six calls and reports the next twelve. The p95 is
+the maximum of those twelve observations. CI checks results without a time
+threshold. Compare latencies with diagnostics disabled.
+
+For a separate plan capture, start a fresh disposable server with these
+additional arguments after the PostgreSQL image name and repeat the run.
+
+```sh
+-c session_preload_libraries=auto_explain -c auto_explain.log_min_duration=0 \
+-c auto_explain.log_analyze=on -c auto_explain.log_timing=off
+```
+
+In the container logs, inspect the distinct workflow definition lookup and
+the ordered activity lease query separately. Check rows removed by filters,
+actual rows and loops at scan nodes. Parallel workers report per-loop
+averages. Compare the first calls with later ones as PostgreSQL can switch
+plans after repeated executions.
+
 ## Before opening a pull request
 
 ```sh
