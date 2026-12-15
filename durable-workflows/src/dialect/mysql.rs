@@ -169,8 +169,8 @@ async fn connection_last_insert_id(
 /// `Display` text of a client I/O or driver error, so both are matched by
 /// message (the server's `lc_messages` must be English, the default).
 ///
-/// - `RolledBack`: a deadlock (1213), lock wait timeout (1205) or
-///   serialization failure.
+/// - `RolledBack`: a native or Vitess-wrapped deadlock (1213), native lock
+///   wait timeout (1205) or serialization failure.
 /// - `Unavailable`: a lost or refused connection (mysql_async I/O errors
 ///   except TLS, "Connection to the server is closed"); a server that is
 ///   shutting down (1053, 1077) or read-only after a failover (1290, 1792);
@@ -210,6 +210,7 @@ pub(crate) fn database_error_transience(
     if ROLLED_BACK_PREFIXES
         .iter()
         .any(|prefix| message.starts_with(prefix))
+        || (*kind == DatabaseErrorKind::Unknown && is_vitess_deadlock(message))
     {
         return Some(Transience::RolledBack);
     }
@@ -221,6 +222,39 @@ pub(crate) fn database_error_transience(
             .iter()
             .any(|marker| lowercase.contains(marker));
     unavailable.then_some(Transience::Unavailable)
+}
+
+/// Match the outer tablet description and its error pair before any echoed SQL.
+fn is_vitess_deadlock(message: &str) -> bool {
+    let Some((target, description)) = message
+        .strip_prefix("target: ")
+        .and_then(|header| header.split_once(": vttablet: rpc error: code = Aborted desc = "))
+    else {
+        return false;
+    };
+    if target.is_empty()
+        || !target
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
+    {
+        return false;
+    }
+
+    let Some(tail) = description.strip_prefix(
+        "Deadlock found when trying to get lock; try restarting transaction \
+         (errno 1213) (sqlstate 40001)",
+    ) else {
+        return false;
+    };
+    let tail = if let Some(caller) = tail.strip_prefix(" (CallerID: ") {
+        let Some((_, tail)) = caller.split_once(')') else {
+            return false;
+        };
+        tail
+    } else {
+        tail
+    };
+    tail.is_empty() || tail.starts_with(": Sql: ")
 }
 
 /// MySQL proxies can send a transport reset as a server error. Diesel
@@ -258,6 +292,25 @@ mod tests {
         ] {
             assert_eq!(classify(Unknown, message), Some(Transience::RolledBack));
         }
+    }
+
+    #[test]
+    fn vitess_deadlock_uses_the_outer_tablet_error() {
+        let fixture = include_str!("../../tests/fixtures/vitess-deadlock.txt").trim_end();
+        assert_eq!(classify(Unknown, fixture), Some(Transience::RolledBack));
+        for fault in [
+            fixture.replacen("(errno 1213)", "(errno 1105)", 1),
+            fixture.replacen("(sqlstate 40001)", "(sqlstate HY000)", 1),
+            fixture.replacen("code = Aborted", "code = Unknown", 1),
+            format!("Unknown column '{fixture}' in 'field list'"),
+            format!(
+                "target: example.0.primary: vttablet: rpc error: code = Aborted desc = \
+                 Unknown column 'example' (errno 1054) (sqlstate 42S22): Sql: {fixture}"
+            ),
+        ] {
+            assert_eq!(classify(Unknown, &fault), None, "{fault}");
+        }
+        assert_eq!(classify(DatabaseErrorKind::UniqueViolation, fixture), None);
     }
 
     #[test]
