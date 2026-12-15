@@ -229,6 +229,7 @@ fn is_vitess_deadlock(message: &str) -> bool {
     let message = message
         .strip_prefix("lookup.Create: ")
         .or_else(|| message.strip_prefix("lookup.Delete: "))
+        .or_else(|| message.strip_prefix("lookup.Map: "))
         .unwrap_or(message);
     let Some((target, description)) = message
         .strip_prefix("target: ")
@@ -335,6 +336,23 @@ mod tests {
             assert_eq!(classify(Unknown, &fault), None, "{fault}");
         }
         assert_eq!(classify(DatabaseErrorKind::UniqueViolation, fixture), None);
+    }
+
+    #[test]
+    fn vitess_lookup_map_requires_one_outer_deadlock() {
+        let fixture = include_str!("../../tests/fixtures/vitess-deadlock.txt").trim_end();
+        let deadlock = format!("lookup.Map: {fixture}");
+        let fault = "target: example.1.primary: vttablet: rpc error: code = \
+                     InvalidArgument desc = Unknown column 'example' (errno 1054) (sqlstate 42S22)";
+
+        assert_eq!(classify(Unknown, &deadlock), Some(Transience::RolledBack));
+        for message in [
+            format!("lookup.Map: {fault}"),
+            format!("lookup.Map: {fault}: Sql: {deadlock:?}"),
+            format!("{deadlock}\n{fault}"),
+        ] {
+            assert_eq!(classify(Unknown, &message), None, "{message}");
+        }
     }
 
     #[test]
