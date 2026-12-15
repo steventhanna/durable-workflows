@@ -226,6 +226,10 @@ pub(crate) fn database_error_transience(
 
 /// Match the outer tablet description and its error pair before any echoed SQL.
 fn is_vitess_deadlock(message: &str) -> bool {
+    let message = message
+        .strip_prefix("lookup.Create: ")
+        .or_else(|| message.strip_prefix("lookup.Delete: "))
+        .unwrap_or(message);
     let Some((target, description)) = message
         .strip_prefix("target: ")
         .and_then(|header| header.split_once(": vttablet: "))
@@ -251,7 +255,12 @@ fn is_vitess_deadlock(message: &str) -> bool {
     diagnostic
         .strip_prefix("(errno 1213) (sqlstate 40001)")
         .is_some_and(|tail| {
-            tail.is_empty() || tail.starts_with(" (CallerID: ") || tail.starts_with(": Sql: ")
+            // Vitess joins multiple shard errors with newlines and escapes the
+            // SQL it echoes. One deadlocked shard cannot classify the batch.
+            !tail.contains('\n')
+                && (tail.is_empty()
+                    || tail.starts_with(" (CallerID: ")
+                    || tail.starts_with(": Sql: "))
         })
 }
 
@@ -304,6 +313,8 @@ mod tests {
                 1,
             ),
             fixture.replacen("CallerID: example", "CallerID: example(worker)", 1),
+            format!("lookup.Create: {fixture}"),
+            format!("lookup.Delete: {fixture}"),
         ] {
             assert_eq!(classify(Unknown, &deadlock), Some(Transience::RolledBack));
         }
@@ -312,6 +323,10 @@ mod tests {
             fixture.replacen("(sqlstate 40001)", "(sqlstate HY000)", 1),
             fixture.replacen("code = Aborted", "code = Unknown", 1),
             format!("Unknown column '{fixture}' in 'field list'"),
+            format!(
+                "{fixture}\ntarget: example.1.primary: vttablet: rpc error: code = \
+                 InvalidArgument desc = Unknown column 'example' (errno 1054) (sqlstate 42S22)"
+            ),
             format!(
                 "target: example.0.primary: vttablet: rpc error: code = Aborted desc = \
                  Unknown column 'example' (errno 1054) (sqlstate 42S22): Sql: {fixture}"
