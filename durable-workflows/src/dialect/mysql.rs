@@ -216,10 +216,28 @@ pub(crate) fn database_error_transience(
     let io_error = message.starts_with("Input/output error: ") && !message.contains("TLS error");
     let lowercase = message.to_ascii_lowercase();
     let unavailable = io_error
+        || (*kind == DatabaseErrorKind::Unknown && is_proxy_connection_reset(&lowercase))
         || UNAVAILABLE_MARKERS
             .iter()
             .any(|marker| lowercase.contains(marker));
     unavailable.then_some(Transience::Unavailable)
+}
+
+/// MySQL proxies can send a transport reset as a server error. Diesel
+/// preserves the message but gives it the same kind as an ordinary SQL error.
+fn is_proxy_connection_reset(message: &str) -> bool {
+    let rpc = message.strip_prefix("rpc error: code = ").or_else(|| {
+        let (_, rpc) = message
+            .strip_prefix("target: ")?
+            .split_once(": rpc error: code = ")?;
+        Some(rpc)
+    });
+    let description = rpc
+        .and_then(|rpc| rpc.split_once(" desc = "))
+        .map_or(message, |(_, desc)| desc);
+    description
+        .strip_prefix("connection error: ")
+        .is_some_and(|detail| detail.contains("connection reset by peer"))
 }
 
 #[cfg(test)]
@@ -282,6 +300,7 @@ mod tests {
             "Access denied for user 'durable'@'10.0.0.1' (using password: YES)",
             "Input/output error: TLS error: `invalid peer certificate'",
             "Unknown column 'nope' in 'field list'",
+            "Unknown column 'connection error: connection reset by peer' in 'field list'",
         ] {
             assert_eq!(classify(Unknown, message), None, "{message}");
         }

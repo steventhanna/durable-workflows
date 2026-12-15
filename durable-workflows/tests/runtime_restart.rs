@@ -7,6 +7,9 @@
 //! connections and drops the open ones, as a restarting database host does
 //! (issue #4: a PlanetScale tablet restart, "connection refused").
 
+#[cfg(feature = "mysql")]
+#[path = "runtime_restart/mysql_reset.rs"]
+mod mysql_reset;
 mod support;
 
 use std::{
@@ -116,13 +119,13 @@ impl FlakyProxy {
         *self.up.lock().unwrap() = CancellationToken::new();
         self.serve(listener);
     }
+}
 
-    /// `url` with its host and port replaced by the proxy's.
-    fn url(&self, url: &str) -> String {
-        let (before, after) = url.split_once('@').expect("database URL has credentials");
-        let path = after.find('/').expect("database URL has a database name");
-        format!("{before}@{}{}", self.address, &after[path..])
-    }
+/// `url` with its host and port replaced by the proxy's.
+fn proxy_url(url: &str, address: SocketAddr) -> String {
+    let (before, after) = url.split_once('@').expect("database URL has credentials");
+    let path = after.find('/').expect("database URL has a database name");
+    format!("{before}@{address}{}", &after[path..])
 }
 
 fn upstream_address(url: &str) -> String {
@@ -255,10 +258,14 @@ async fn a_database_outage_does_not_spend_the_restart_budget() {
     let proxy = FlakyProxy::start(upstream_address(&url)).await;
     let logs = CapturedLogs::default();
     let _logging = logs.install();
-    let handle = runtime(pool_for(proxy.url(&url)).await, "outage-runtime", config())
-        .spawn()
-        .await
-        .expect("runtime starts");
+    let handle = runtime(
+        pool_for(proxy_url(&url, proxy.address)).await,
+        "outage-runtime",
+        config(),
+    )
+    .spawn()
+    .await
+    .expect("runtime starts");
     let completion = handle.completion_token();
 
     proxy.go_down();
@@ -334,7 +341,7 @@ async fn an_outage_longer_than_the_limit_stops_the_runtime_and_logs_why() {
     let logs = CapturedLogs::default();
     let _logging = logs.install();
     let handle = runtime(
-        pool_for(proxy.url(&url)).await,
+        pool_for(proxy_url(&url, proxy.address)).await,
         "outage-limit-runtime",
         config().with_max_transient_outage(Duration::from_millis(300)),
     )

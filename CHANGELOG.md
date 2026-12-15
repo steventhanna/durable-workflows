@@ -14,6 +14,10 @@ production on MySQL since August 2026.
 
 ### Fixed
 
+- Treat MySQL proxy connection resets as transient database outages.
+  The runtime restarts affected tasks with bounded backoff and checks
+  durable state after a lost commit response.
+
 - Batch activity claims sample database time and check idle topics in one
   read after acquiring the topic locks. Topics with lease holders still
   reconcile expired attempts and count occupied slots before claiming work.
