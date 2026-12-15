@@ -228,7 +228,7 @@ pub(crate) fn database_error_transience(
 fn is_vitess_deadlock(message: &str) -> bool {
     let Some((target, description)) = message
         .strip_prefix("target: ")
-        .and_then(|header| header.split_once(": vttablet: rpc error: code = Aborted desc = "))
+        .and_then(|header| header.split_once(": vttablet: "))
     else {
         return false;
     };
@@ -240,21 +240,19 @@ fn is_vitess_deadlock(message: &str) -> bool {
         return false;
     }
 
-    let Some(tail) = description.strip_prefix(
-        "Deadlock found when trying to get lock; try restarting transaction \
-         (errno 1213) (sqlstate 40001)",
-    ) else {
-        return false;
-    };
-    let tail = if let Some(caller) = tail.strip_prefix(" (CallerID: ") {
-        let Some((_, tail)) = caller.split_once(')') else {
-            return false;
-        };
-        tail
-    } else {
-        tail
-    };
-    tail.is_empty() || tail.starts_with(": Sql: ")
+    // BeginExecute can carry a tablet error in-band without the gRPC text.
+    let description = description
+        .strip_prefix("rpc error: code = Aborted desc = ")
+        .unwrap_or(description);
+    // Terse tablet errors omit the English diagnostic and start at the pair.
+    let diagnostic = description
+        .strip_prefix("Deadlock found when trying to get lock; try restarting transaction ")
+        .unwrap_or(description);
+    diagnostic
+        .strip_prefix("(errno 1213) (sqlstate 40001)")
+        .is_some_and(|tail| {
+            tail.is_empty() || tail.starts_with(" (CallerID: ") || tail.starts_with(": Sql: ")
+        })
 }
 
 /// MySQL proxies can send a transport reset as a server error. Diesel
@@ -298,6 +296,17 @@ mod tests {
     fn vitess_deadlock_uses_the_outer_tablet_error() {
         let fixture = include_str!("../../tests/fixtures/vitess-deadlock.txt").trim_end();
         assert_eq!(classify(Unknown, fixture), Some(Transience::RolledBack));
+        for deadlock in [
+            fixture.replacen("rpc error: code = Aborted desc = ", "", 1),
+            fixture.replacen(
+                "Deadlock found when trying to get lock; try restarting transaction ",
+                "",
+                1,
+            ),
+            fixture.replacen("CallerID: example", "CallerID: example(worker)", 1),
+        ] {
+            assert_eq!(classify(Unknown, &deadlock), Some(Transience::RolledBack));
+        }
         for fault in [
             fixture.replacen("(errno 1213)", "(errno 1105)", 1),
             fixture.replacen("(sqlstate 40001)", "(sqlstate HY000)", 1),
