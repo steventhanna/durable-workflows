@@ -169,8 +169,8 @@ async fn connection_last_insert_id(
 /// `Display` text of a client I/O or driver error, so both are matched by
 /// message (the server's `lc_messages` must be English, the default).
 ///
-/// - `RolledBack`: a deadlock (1213), lock wait timeout (1205) or
-///   serialization failure.
+/// - `RolledBack`: a native or Vitess-wrapped deadlock (1213), native lock
+///   wait timeout (1205) or serialization failure.
 /// - `Unavailable`: a lost or refused connection (mysql_async I/O errors
 ///   except TLS, "Connection to the server is closed"); a server that is
 ///   shutting down (1053, 1077) or read-only after a failover (1290, 1792);
@@ -210,6 +210,7 @@ pub(crate) fn database_error_transience(
     if ROLLED_BACK_PREFIXES
         .iter()
         .any(|prefix| message.starts_with(prefix))
+        || (*kind == DatabaseErrorKind::Unknown && is_vitess_deadlock(message))
     {
         return Some(Transience::RolledBack);
     }
@@ -221,6 +222,47 @@ pub(crate) fn database_error_transience(
             .iter()
             .any(|marker| lowercase.contains(marker));
     unavailable.then_some(Transience::Unavailable)
+}
+
+/// Match the outer tablet description and its error pair before any echoed SQL.
+fn is_vitess_deadlock(message: &str) -> bool {
+    let message = message
+        .strip_prefix("lookup.Create: ")
+        .or_else(|| message.strip_prefix("lookup.Delete: "))
+        .or_else(|| message.strip_prefix("lookup.Map: "))
+        .unwrap_or(message);
+    let Some((target, description)) = message
+        .strip_prefix("target: ")
+        .and_then(|header| header.split_once(": vttablet: "))
+    else {
+        return false;
+    };
+    if target.is_empty()
+        || !target
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
+    {
+        return false;
+    }
+
+    // BeginExecute can carry a tablet error in-band without the gRPC text.
+    let description = description
+        .strip_prefix("rpc error: code = Aborted desc = ")
+        .unwrap_or(description);
+    // Terse tablet errors omit the English diagnostic and start at the pair.
+    let diagnostic = description
+        .strip_prefix("Deadlock found when trying to get lock; try restarting transaction ")
+        .unwrap_or(description);
+    diagnostic
+        .strip_prefix("(errno 1213) (sqlstate 40001)")
+        .is_some_and(|tail| {
+            // Vitess joins multiple shard errors with newlines and escapes the
+            // SQL it echoes. One deadlocked shard cannot classify the batch.
+            !tail.contains('\n')
+                && (tail.is_empty()
+                    || tail.starts_with(" (CallerID: ")
+                    || tail.starts_with(": Sql: "))
+        })
 }
 
 /// MySQL proxies can send a transport reset as a server error. Diesel
@@ -257,6 +299,59 @@ mod tests {
             "Lock wait timeout exceeded; try restarting transaction",
         ] {
             assert_eq!(classify(Unknown, message), Some(Transience::RolledBack));
+        }
+    }
+
+    #[test]
+    fn vitess_deadlock_uses_the_outer_tablet_error() {
+        let fixture = include_str!("../../tests/fixtures/vitess-deadlock.txt").trim_end();
+        assert_eq!(classify(Unknown, fixture), Some(Transience::RolledBack));
+        for deadlock in [
+            fixture.replacen("rpc error: code = Aborted desc = ", "", 1),
+            fixture.replacen(
+                "Deadlock found when trying to get lock; try restarting transaction ",
+                "",
+                1,
+            ),
+            fixture.replacen("CallerID: example", "CallerID: example(worker)", 1),
+            format!("lookup.Create: {fixture}"),
+            format!("lookup.Delete: {fixture}"),
+        ] {
+            assert_eq!(classify(Unknown, &deadlock), Some(Transience::RolledBack));
+        }
+        for fault in [
+            fixture.replacen("(errno 1213)", "(errno 1105)", 1),
+            fixture.replacen("(sqlstate 40001)", "(sqlstate HY000)", 1),
+            fixture.replacen("code = Aborted", "code = Unknown", 1),
+            format!("Unknown column '{fixture}' in 'field list'"),
+            format!(
+                "{fixture}\ntarget: example.1.primary: vttablet: rpc error: code = \
+                 InvalidArgument desc = Unknown column 'example' (errno 1054) (sqlstate 42S22)"
+            ),
+            format!(
+                "target: example.0.primary: vttablet: rpc error: code = Aborted desc = \
+                 Unknown column 'example' (errno 1054) (sqlstate 42S22): Sql: {fixture}"
+            ),
+        ] {
+            assert_eq!(classify(Unknown, &fault), None, "{fault}");
+        }
+        assert_eq!(classify(DatabaseErrorKind::UniqueViolation, fixture), None);
+    }
+
+    #[test]
+    fn vitess_lookup_map_requires_one_outer_deadlock() {
+        let fixture = include_str!("../../tests/fixtures/vitess-deadlock.txt").trim_end();
+        let deadlock = format!("lookup.Map: {fixture}");
+        let fault = "target: example.1.primary: vttablet: rpc error: code = \
+                     InvalidArgument desc = Unknown column 'example' (errno 1054) (sqlstate 42S22)";
+
+        assert_eq!(classify(Unknown, &deadlock), Some(Transience::RolledBack));
+        for message in [
+            format!("lookup.Map: {fault}"),
+            format!("lookup.Map: {fault}: Sql: {deadlock:?}"),
+            format!("{deadlock}\n{fault}"),
+        ] {
+            assert_eq!(classify(Unknown, &message), None, "{message}");
         }
     }
 

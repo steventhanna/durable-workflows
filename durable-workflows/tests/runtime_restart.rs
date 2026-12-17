@@ -8,6 +8,9 @@
 //! (issue #4: a PlanetScale tablet restart, "connection refused").
 
 #[cfg(feature = "mysql")]
+#[path = "runtime_restart/mysql_deadlock.rs"]
+mod mysql_deadlock;
+#[cfg(feature = "mysql")]
 #[path = "runtime_restart/mysql_reset.rs"]
 mod mysql_reset;
 mod support;

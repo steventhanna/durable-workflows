@@ -283,7 +283,9 @@ the same classifier as G1's `BenignActivationKind::Transient`):
   does not spend the restart budget. When one task's transient failures
   have lasted longer than `max_transient_outage` (15 min) with no healthy
   run between them, the runtime cancels itself.
-  A MySQL proxy may report a peer reset as a query error. A transport
+  A Vitess tablet error reporting deadlock 1213 / 40001 in its outer
+  description is a rollback. Codes embedded in echoed SQL do not establish
+  rollback. A MySQL proxy may report a peer reset as a query error. A transport
   reset is classified as unavailable, including during COMMIT. A restarted
   task polls durable state again because the outcome of the previous
   transaction can be unknown.

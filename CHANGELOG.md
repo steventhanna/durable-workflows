@@ -14,6 +14,9 @@ production on MySQL since August 2026.
 
 ### Fixed
 
+- Treat Vitess-wrapped MySQL deadlocks as transient rollbacks. A retry uses
+  the transient backoff and outage limit without spending the fault budget.
+
 - Treat MySQL proxy connection resets as transient database outages.
   The runtime restarts affected tasks with bounded backoff and checks
   durable state after a lost commit response.
